@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "If you use KeyShred in your research, please cite it as below."
+title: "KeyShred: crypto-shredding for DuckDB and the lakehouse"
+type: software
+authors:
+  - family-names: Movchanyuk
+    given-names: Aleksey
+    affiliation: DataToGo Limited
+repository-code: "https://github.com/keyshred-io/keyshred"
+url: "https://keyshred.io"
+license: Apache-2.0
+version: 0.0.1
+date-released: 2026-12-20
+keywords:
+  - crypto-shredding
+  - encryption
+  - GDPR
+  - DuckDB
+  - privacy

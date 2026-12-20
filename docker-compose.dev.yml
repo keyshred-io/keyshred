@@ -1,0 +1,17 @@
+# Local development only. Not for production: fixed passwords, Vault in dev mode.
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: keyshred
+      POSTGRES_PASSWORD: keyshred
+      POSTGRES_DB: keyshred
+    ports:
+      - "5432:5432"
+  vault:
+    image: hashicorp/vault:1.18
+    command: server -dev -dev-root-token-id=dev-root-token
+    cap_add:
+      - IPC_LOCK
+    ports:
+      - "8200:8200"

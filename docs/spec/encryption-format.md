@@ -1,0 +1,92 @@
+# KeyShred encryption format, version 1
+
+Status: **draft**. This document is the contract between every KeyShred
+implementation: `keyshred-core` (Rust), the C++ DuckDB extension, and any
+future port. An implementation is correct only if it reproduces every entry in
+[`testdata/vectors.json`](../../testdata/vectors.json).
+
+## 1. Keys
+
+| Key | Size | Where it lives |
+|---|---|---|
+| **DEK** (data encryption key) | 256 bits | One per data subject. Stored only wrapped by the KEK, in `subject_keys.wrapped_dek`. |
+| **KEK** (key encryption key) | Provider-defined | Never leaves the KMS (AWS KMS, GCP KMS, Azure Key Vault, HashiCorp Vault). |
+| **Key id** | 128 bits | Random, unique per DEK. Stored in every ciphertext so the right DEK can be found. |
+
+DEKs are generated from the operating system's cryptographically secure random
+number generator. Destroying a subject's DEK (and every copy of its wrapped
+form) is what erases the subject's data.
+
+## 2. Cipher
+
+AES-256-GCM with a 96-bit nonce and a 128-bit tag.
+
+Version 1 defines one mode:
+
+| Mode byte | Name | Nonce |
+|---|---|---|
+| `0x01` | Randomised | 12 random bytes per value |
+
+A deterministic mode (equal plaintexts give equal ciphertexts, so equality
+joins and filters work) is planned for a later version. It will get its own
+mode byte and its own test vectors.
+
+## 3. Ciphertext layout
+
+```
+offset  size  field
+0       1     version     0x01
+1       1     mode        0x01 (randomised)
+2       16    key_id
+18      12    nonce
+30      n     encrypted value
+30+n    16    GCM tag
+```
+
+Total length: `30 + plaintext_length + 16` bytes. Values are stored as binary
+(`BLOB`/`bytea`) columns. Text encodings such as base64 are an application
+choice, outside this format.
+
+## 4. Additional authenticated data (AAD)
+
+Every value is bound to where it lives. The AAD is:
+
+```
+"keyshred/v1"                      11 ASCII bytes
+u32be(len(table))  || table        UTF-8 bytes
+u32be(len(column)) || column       UTF-8 bytes
+u32be(len(subject_id)) || subject_id   UTF-8 bytes
+version || mode || key_id          the first 18 bytes of the ciphertext
+```
+
+`u32be` is a 4-byte big-endian unsigned length. The length prefixes make the
+encoding unambiguous.
+
+Consequences:
+
+- A value copied to another subject's row, another column or another table
+  fails to decrypt.
+- Changing the version, mode or key id bytes makes decryption fail.
+
+`table` and `column` are the logical names configured in the KeyShred policy,
+not physical file paths, so moving data between storage locations does not
+break decryption. Renaming a protected column requires re-encryption or a
+policy alias.
+
+## 5. Decryption
+
+1. Reject input shorter than 46 bytes (`TooShort`).
+2. Reject an unknown version byte or mode byte.
+3. Read the key id, look up and unwrap the subject's DEK.
+4. If the DEK has been destroyed, return the **erased** result (SQL `NULL`
+   with an erased flag, never an error that aborts a whole query).
+5. Rebuild the AAD and decrypt. Any authentication failure is reported as a
+   single error type, without detail about which part was wrong.
+
+## 6. Rules for implementers
+
+- Never reuse a nonce with the same DEK. Always draw nonces from a CSPRNG.
+- Zero DEKs in memory after use.
+- Never log plaintexts, DEKs or wrapped DEKs.
+- Changing anything in sections 2 to 4 requires a new version byte and new
+  test vectors. Old versions remain readable.
