@@ -1,0 +1,25 @@
+[package]
+name = "keyshred-core"
+description = "KeyShred encryption format: per-subject field encryption for crypto-shredding"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[lib]
+# rlib for Rust users; staticlib for linking into the C++ DuckDB extension
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+aes-gcm.workspace = true
+rand_core.workspace = true
+zeroize.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde.workspace = true
+serde_json.workspace = true
+hex.workspace = true

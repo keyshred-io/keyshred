@@ -1,0 +1,50 @@
+{
+  "format_version": 1,
+  "note": "Test-only keys and nonces. Never reuse a nonce with a real key.",
+  "vectors": [
+    {
+      "ciphertext": "0101a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a101010101010101010101010127d7e19ceb7bada17164ccf0ccde1ba85d08da6d460519fe098b0d5b4b6053",
+      "column": "email",
+      "dek": "1111111111111111111111111111111111111111111111111111111111111111",
+      "description": "ascii email",
+      "key_id": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "nonce": "010101010101010101010101",
+      "plaintext_hex": "616461406578616d706c652e636f6d",
+      "subject_id": "4711",
+      "table": "customers"
+    },
+    {
+      "ciphertext": "0101a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2020202020202020202020202342b764e3d040ee09e322b9a17e2123e",
+      "column": "phone",
+      "dek": "2222222222222222222222222222222222222222222222222222222222222222",
+      "description": "empty plaintext",
+      "key_id": "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+      "nonce": "020202020202020202020202",
+      "plaintext_hex": "",
+      "subject_id": "4711",
+      "table": "customers"
+    },
+    {
+      "ciphertext": "0101a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3030303030303030303030303c8b3f03e51e4ea176d339a0eb54f5a5c7e6cc096746ebec64a16f145169a35a6b3d13551eda2f03a1e67ee55c6",
+      "column": "full_name",
+      "dek": "3333333333333333333333333333333333333333333333333333333333333333",
+      "description": "unicode name",
+      "key_id": "a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3",
+      "nonce": "030303030303030303030303",
+      "plaintext_hex": "d09ed0bbd0b5d0bdd0b020d09ad0bed0b2d0b0d0bbd0b5d0bdd0bad0be",
+      "subject_id": "c-0042",
+      "table": "customers"
+    },
+    {
+      "ciphertext": "0101a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a104040404040404040404040402150f45d15913527e10adb8d338e1f664f744cd59d6d93078e3ed8ca66e24",
+      "column": "email",
+      "dek": "1111111111111111111111111111111111111111111111111111111111111111",
+      "description": "same plaintext, other subject",
+      "key_id": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "nonce": "040404040404040404040404",
+      "plaintext_hex": "616461406578616d706c652e636f6d",
+      "subject_id": "4712",
+      "table": "customers"
+    }
+  ]
+}
