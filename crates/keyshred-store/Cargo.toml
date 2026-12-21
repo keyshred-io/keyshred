@@ -19,7 +19,16 @@ serde_json.workspace = true
 hex.workspace = true
 rand_core.workspace = true
 sha2.workspace = true
+object_store = { workspace = true, optional = true }
+
+[features]
+# Object storage backend (in-memory store for tests); cloud providers below.
+object-store = ["dep:object_store"]
+aws = ["object-store", "object_store/aws"]
+gcp = ["object-store", "object_store/gcp"]
+azure = ["object-store", "object_store/azure"]
 
 [dev-dependencies]
-tokio.workspace = true
+tokio = { workspace = true, features = ["time"] }
+object_store.workspace = true
 tempfile.workspace = true

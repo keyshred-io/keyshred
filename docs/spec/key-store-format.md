@@ -43,6 +43,9 @@ delete off** and its own access policy, or a local folder. Shard file names are
 the shard index in decimal, zero-padded to at least four digits. Shard files
 are created on first use.
 
+Implementations may also write `v1/.versioning-probe` (arbitrary content) to
+check that the store does not keep object versions. Readers ignore it.
+
 ### 2.1 meta.json
 
 ```json

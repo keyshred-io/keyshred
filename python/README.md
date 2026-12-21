@@ -46,6 +46,22 @@ back = ks.decrypt(pq.read_table("customers.parquet"), policy,
 `encrypt` and `decrypt` accept any Arrow table, record batch or stream (pyarrow,
 Polars, DuckDB) and return a `pyarrow.Table`.
 
-Production key stores (S3, GCS, Azure Blob) and cloud KMS providers are on the
+Outside development, give the client URLs for the key store, the audit log
+and the KMS. Credentials come from each provider's usual environment variables
+and configuration files.
+
+```python
+ks = keyshred.Client(
+    key_store="s3://acme-keyshred-keys/prod",    # versioning must be off
+    audit="s3://acme-keyshred-audit/prod",
+    kms="aws-kms://arn:aws:kms:eu-west-2:111122223333:key/EXAMPLE",
+    actor="etl-job",
+    cache_ttl_seconds=60,                        # erasure delay for other clients
+)
+```
+
+`gs://` and `az://` URLs work the same way. GCS cannot report whether
+versioning is on, so it needs `allow_unverified_versioning=True` after you
+have checked the bucket yourself. Other cloud KMS providers are on the
 roadmap. See https://github.com/keyshred-io/keyshred for the design, threat
 model and regulatory notes. Licence: Apache-2.0, DataToGo Limited.

@@ -128,6 +128,8 @@ fn runtime() -> PyResult<Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .thread_name("keyshred")
+        // Cloud SDKs (object storage, KMS) need timers and I/O.
+        .enable_all()
         .build()
         .map_err(|e| KeyShredError::new_err(format!("cannot start runtime: {e}")))
 }
@@ -151,6 +153,39 @@ fn map_batches(
 
 #[pymethods]
 impl Client {
+    /// Open a client. `key_store` and `audit` are locations such as
+    /// `s3://bucket/prefix`, `gs://...`, `az://...` or `file:///path` (they
+    /// must differ); `kms` is `aws-kms://<key ARN>` or `dev:///path/to/key`
+    /// (development only). Cloud credentials come from the environment.
+    #[new]
+    #[pyo3(signature = (key_store, audit, kms, actor, cache_ttl_seconds = 60.0, allow_unverified_versioning = false))]
+    fn new(
+        py: Python<'_>,
+        key_store: String,
+        audit: String,
+        kms: String,
+        actor: String,
+        cache_ttl_seconds: f64,
+        allow_unverified_versioning: bool,
+    ) -> PyResult<Self> {
+        if !(cache_ttl_seconds.is_finite() && cache_ttl_seconds >= 0.0) {
+            return Err(PyValueError::new_err(
+                "cache_ttl_seconds must be zero or positive",
+            ));
+        }
+        let mut config = keyshred::ClientConfig::new(key_store, audit, kms, actor);
+        config.cache_ttl = std::time::Duration::from_secs_f64(cache_ttl_seconds);
+        config.allow_unverified_versioning = allow_unverified_versioning;
+        let runtime = runtime()?;
+        let inner = py
+            .detach(|| runtime.block_on(SdkClient::open(config)))
+            .map_err(to_py)?;
+        Ok(Client {
+            inner: Arc::new(inner),
+            runtime,
+        })
+    }
+
     /// A local **development** client: key store, audit log and an
     /// unencrypted development master key, all under `path`.
     #[staticmethod]

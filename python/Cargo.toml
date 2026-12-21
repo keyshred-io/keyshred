@@ -19,10 +19,10 @@ test = false
 doctest = false
 
 [dependencies]
-keyshred.workspace = true
+keyshred = { workspace = true, features = ["aws", "gcp", "azure"] }
 pyo3.workspace = true
 pyo3-arrow.workspace = true
 arrow-array.workspace = true
 arrow-schema.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["time", "net"] }

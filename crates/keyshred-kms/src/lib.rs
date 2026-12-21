@@ -8,14 +8,18 @@
 //! key, so reading many subjects costs one KMS call per shard, not one per
 //! subject.
 //!
-//! Providers today: [`DevKms`], a local development key. Planned: AWS KMS,
-//! GCP KMS, Azure Key Vault and HashiCorp Vault, behind Cargo feature flags,
-//! and destroying master-key versions after rotation.
+//! Providers: [`DevKms`], a local development key, and `AwsKms` (feature
+//! `aws`). Planned: GCP KMS, Azure Key Vault and HashiCorp Vault, and master-key
+//! rotation.
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "aws")]
+mod aws;
 mod dev;
 
+#[cfg(feature = "aws")]
+pub use aws::AwsKms;
 pub use dev::DevKms;
 
 use async_trait::async_trait;
@@ -34,6 +38,10 @@ pub enum KmsError {
     /// Reading or writing local provider state failed.
     #[error("KMS I/O error")]
     Io(#[from] std::io::Error),
+    /// The KMS provider failed (network, permissions, throttling, disabled
+    /// key). The message comes from the provider and holds no key material.
+    #[error("KMS provider error: {0}")]
+    Provider(String),
     /// The operating system's random number generator failed.
     #[error("the system random number generator failed")]
     Rng,

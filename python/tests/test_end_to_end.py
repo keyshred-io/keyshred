@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """End to end: encrypt, write Parquet, forget a subject, read back erased."""
 
+import os
+import secrets
+
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -121,4 +124,54 @@ def test_audit_log(ks, policy):
     ks.forget(4712, reason="erasure request 2026-002")
     actions = [e["action"] for e in ks.audit_entries()]
     assert actions == ["encrypt", "decrypt", "forget"]
+    assert ks.verify_audit() == 3
+
+
+def test_client_from_urls(tmp_path, policy):
+    def open_client():
+        return keyshred.Client(
+            key_store=(tmp_path / "keys").as_uri(),
+            audit=(tmp_path / "audit").as_uri(),
+            kms=f"dev://{tmp_path / 'dev-master.key'}",
+            actor="pytest",
+            cache_ttl_seconds=0,
+        )
+
+    safe = open_client().encrypt(customers(), policy, table_name="customers")
+    # A second client on the same store finds the same keys.
+    other = open_client()
+    back = other.decrypt(safe, policy, table_name="customers", purpose="pytest")
+    assert back.equals(customers().cast(back.schema))
+    other.forget(4711, reason="erasure request")
+    after = open_client().decrypt(
+        safe, policy, table_name="customers", purpose="pytest", erased_column="erased"
+    )
+    assert after.column("erased").to_pylist() == [True, False, True]
+
+    with pytest.raises(keyshred.KeyShredError):
+        keyshred.Client(
+            key_store=(tmp_path / "keys").as_uri(),
+            audit=(tmp_path / "keys").as_uri(),
+            kms=f"dev://{tmp_path / 'dev-master.key'}",
+            actor="pytest",
+        )
+    with pytest.raises(keyshred.KeyShredError):
+        keyshred.Client(key_store="memory://k", audit="memory://a", kms="dev://relative.key", actor="a")
+
+
+@pytest.mark.skipif(
+    "KEYSHRED_TEST_S3_URL" not in os.environ, reason="object-storage test environment not set"
+)
+def test_client_on_s3_and_aws_kms(policy):
+    run = secrets.token_hex(8)
+    ks = keyshred.Client(
+        key_store=f"{os.environ['KEYSHRED_TEST_S3_URL']}/py-{run}",
+        audit=f"{os.environ['KEYSHRED_TEST_S3_AUDIT_URL']}/py-{run}",
+        kms=f"aws-kms://{os.environ['KEYSHRED_TEST_AWS_KMS_KEY']}",
+        actor="pytest",
+    )
+    safe = ks.encrypt(customers(), policy, table_name="customers")
+    assert ks.forget(4711, reason="erasure request")["outcome"] == "key_destroyed"
+    after = ks.decrypt(safe, policy, table_name="customers", purpose="pytest", erased_column="e")
+    assert after.column("e").to_pylist() == [True, False, True]
     assert ks.verify_audit() == 3

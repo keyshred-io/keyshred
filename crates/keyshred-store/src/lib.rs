@@ -17,8 +17,8 @@
 //! The default implementation is [`ShardedKeyStore`]: subjects are spread over
 //! a fixed number of shard files, each sealed by its own shard key, which the
 //! KMS wraps. It runs on any [`BlobStore`] that supports conditional writes:
-//! today a [`LocalFolder`]; object storage (S3, GCS, Azure Blob, MinIO) comes
-//! next. Postgres and DynamoDB will implement [`KeyStore`] directly.
+//! a [`LocalFolder`], or object storage (S3 and S3-compatible, GCS, Azure
+//! Blob) with the `aws`, `gcp` or `azure` features. Postgres and DynamoDB will implement [`KeyStore`] directly.
 //!
 //! The format is specified in `docs/spec/key-store-format.md`.
 
@@ -26,11 +26,15 @@
 
 mod blob;
 mod local;
+#[cfg(feature = "object-store")]
+mod object;
 mod sharded;
 
 pub use blob::{Blob, BlobStore, PutMode, PutOutcome, Version};
 pub use local::LocalFolder;
-pub use sharded::{ShardedKeyStore, DEFAULT_SHARD_COUNT};
+#[cfg(feature = "object-store")]
+pub use object::{ObjectStoreBlobs, VersioningDetection};
+pub use sharded::{ShardedKeyStore, DEFAULT_CACHE_TTL, DEFAULT_SHARD_COUNT};
 
 use async_trait::async_trait;
 use keyshred_core::{Dek, KeyId};
