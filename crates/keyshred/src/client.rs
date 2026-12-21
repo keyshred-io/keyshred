@@ -1,0 +1,433 @@
+// Copyright 2026 DataToGo Limited
+// SPDX-License-Identifier: Apache-2.0
+
+//! The KeyShred client: encrypt, decrypt, forget and legal holds.
+
+use crate::audit::{Action, AuditEvent, AuditLog, LegalHold};
+use crate::certificate::{
+    ErasureCertificate, ErasureOutcome, STATEMENT_DESTROYED, STATEMENT_NO_KEY,
+};
+use crate::columns::{
+    build_plain, bytes_of, encrypted_metadata, subject_ids, Plain, META_ENCRYPTION,
+    META_ORIGINAL_TYPE,
+};
+use crate::{Error, Policy};
+use arrow_array::{ArrayRef, BooleanArray, LargeBinaryArray, RecordBatch};
+use arrow_schema::{DataType, Field, Schema};
+use keyshred_core::{Context, KeyId};
+use keyshred_kms::{DevKms, Kms};
+use keyshred_store::{
+    BlobStore, Destroyed, KeyStore, LocalFolder, ShardedKeyStore, SubjectKey, DEFAULT_SHARD_COUNT,
+};
+use rand_core::{OsRng, RngCore};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+
+/// The result of [`Client::decrypt`].
+pub struct Decrypted {
+    /// The batch with protected columns decrypted to their original types.
+    /// Values of forgotten subjects are null.
+    pub batch: RecordBatch,
+    /// One entry per row: `true` where a protected value was present but its
+    /// subject's key has been destroyed (the value is now null).
+    pub erased: BooleanArray,
+}
+
+/// Encrypts, decrypts and forgets, using a key store and an audit log.
+///
+/// Every operation that uses keys is written to the audit log.
+pub struct Client {
+    store: Arc<dyn KeyStore>,
+    audit: AuditLog,
+    actor: String,
+}
+
+impl Client {
+    /// A client over an existing key store and audit log. `actor` names the
+    /// service or person acting, and appears in every audit entry.
+    pub fn new(store: Arc<dyn KeyStore>, audit: AuditLog, actor: impl Into<String>) -> Self {
+        Client {
+            store,
+            audit,
+            actor: actor.into(),
+        }
+    }
+
+    /// A local development client in `dir`: key store in `dir/store`, audit
+    /// log in `dir/audit`, and a development master key in
+    /// `dir/dev-master.key`. Created on first use. **Development only**: the
+    /// master key is an unencrypted file.
+    pub async fn local(dir: impl AsRef<Path>, actor: impl Into<String>) -> Result<Self, Error> {
+        let dir = dir.as_ref();
+        let kms: Arc<dyn Kms> = Arc::new(DevKms::open_or_create(&dir.join("dev-master.key"))?);
+        let blobs: Arc<dyn BlobStore> = Arc::new(LocalFolder::new(dir.join("store")));
+        let store = ShardedKeyStore::open_or_init(blobs, kms.clone(), DEFAULT_SHARD_COUNT).await?;
+        let audit_blobs: Arc<dyn BlobStore> = Arc::new(LocalFolder::new(dir.join("audit")));
+        let audit = AuditLog::open_or_init(audit_blobs, kms).await?;
+        Ok(Self::new(Arc::new(store), audit, actor))
+    }
+
+    /// The audit log.
+    pub fn audit(&self) -> &AuditLog {
+        &self.audit
+    }
+
+    /// Encrypt the policy's columns of `batch` for `table`. Each value is
+    /// encrypted under its row's subject key (created if needed) and bound to
+    /// the table, column and subject. Encrypted columns become `LargeBinary`
+    /// with their original type in the field metadata. Nulls stay null.
+    pub async fn encrypt(
+        &self,
+        batch: &RecordBatch,
+        policy: &Policy,
+        table: &str,
+    ) -> Result<RecordBatch, Error> {
+        let tp = policy.table(table)?;
+        let subjects = subject_ids(column(batch, &tp.subject)?.as_ref(), &tp.subject)?;
+
+        // Check every column before creating any key.
+        let schema = batch.schema();
+        let mut targets = Vec::new();
+        for name in &tp.encrypt {
+            let (idx, field) = schema
+                .column_with_name(name)
+                .ok_or_else(|| Error::Schema(format!("column '{name}' is not in the batch")))?;
+            if field.metadata().contains_key(META_ENCRYPTION) {
+                return Err(Error::Schema(format!(
+                    "column '{name}' is already encrypted"
+                )));
+            }
+            let kind = Plain::of(field.data_type()).ok_or_else(|| {
+                Error::Schema(format!(
+                    "column '{name}' has type {}; only string and binary columns can be encrypted",
+                    field.data_type()
+                ))
+            })?;
+            targets.push((idx, kind));
+        }
+
+        let keys = self.keys_for(&subjects, true).await?;
+        let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+        let mut fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+        for (idx, kind) in targets {
+            let name = fields[idx].name().clone();
+            let values = bytes_of(columns[idx].as_ref()).ok_or(Error::Internal("column type"))?;
+            let mut out: Vec<Option<Vec<u8>>> = Vec::with_capacity(values.len());
+            for (row, value) in values.into_iter().enumerate() {
+                out.push(match value {
+                    None => None,
+                    Some(plain) => {
+                        let key = keys
+                            .get(&subjects[row])
+                            .ok_or(Error::Internal("missing subject key"))?;
+                        let ctx = Context {
+                            table: table.as_bytes(),
+                            column: name.as_bytes(),
+                            subject_id: &subjects[row],
+                        };
+                        Some(keyshred_core::encrypt(&key.dek, &key.key_id, &ctx, plain)?)
+                    }
+                });
+            }
+            columns[idx] = Arc::new(LargeBinaryArray::from_iter(
+                out.iter().map(|v| v.as_deref()),
+            ));
+            let f = &fields[idx];
+            fields[idx] = Field::new(f.name(), DataType::LargeBinary, f.is_nullable())
+                .with_metadata(encrypted_metadata(f.metadata(), kind));
+        }
+
+        let out = RecordBatch::try_new(
+            Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())),
+            columns,
+        )?;
+        self.audit
+            .append(AuditEvent {
+                actor: self.actor.clone(),
+                action: Some(Action::Encrypt),
+                table: Some(table.into()),
+                columns: Some(tp.encrypt.clone()),
+                rows: Some(batch.num_rows() as u64),
+                subjects: Some(keys.len() as u64),
+                ..AuditEvent::default()
+            })
+            .await?;
+        Ok(out)
+    }
+
+    /// Decrypt the policy's encrypted columns of `batch` for `table`.
+    ///
+    /// `purpose` states why plaintext is needed and is written to the audit
+    /// log; it must not be empty. Values whose subject has been forgotten
+    /// become null and are flagged in [`Decrypted::erased`]; they never cause
+    /// an error. A value that fails authentication (wrong table, column or
+    /// subject, or altered bytes) is an error.
+    pub async fn decrypt(
+        &self,
+        batch: &RecordBatch,
+        policy: &Policy,
+        table: &str,
+        purpose: &str,
+    ) -> Result<Decrypted, Error> {
+        if purpose.trim().is_empty() {
+            return Err(Error::PurposeRequired);
+        }
+        let tp = policy.table(table)?;
+        let subjects = subject_ids(column(batch, &tp.subject)?.as_ref(), &tp.subject)?;
+        let schema = batch.schema();
+
+        let mut targets = Vec::new();
+        for name in &tp.encrypt {
+            let Some((idx, field)) = schema.column_with_name(name) else {
+                return Err(Error::Schema(format!(
+                    "column '{name}' is not in the batch"
+                )));
+            };
+            let kind = match field.metadata().get(META_ORIGINAL_TYPE) {
+                Some(t) => Plain::from_name(t).ok_or_else(|| {
+                    Error::Schema(format!("column '{name}' has an unknown original type"))
+                })?,
+                None => Plain::Binary,
+            };
+            if !matches!(
+                field.data_type(),
+                DataType::LargeBinary | DataType::Binary | DataType::BinaryView
+            ) {
+                return Err(Error::Schema(format!(
+                    "column '{name}' is not encrypted (type {})",
+                    field.data_type()
+                )));
+            }
+            targets.push((idx, kind));
+        }
+
+        let keys = self.keys_for(&subjects, false).await?;
+        // Key ids of every subject in this batch: a value carrying another
+        // subject's live key id was moved between rows, not erased.
+        let live_ids: std::collections::HashSet<KeyId> = keys.values().map(|k| k.key_id).collect();
+        let mut erased = vec![false; batch.num_rows()];
+        let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+        let mut fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+        for (idx, kind) in targets {
+            let name = fields[idx].name().clone();
+            let values = bytes_of(columns[idx].as_ref()).ok_or(Error::Internal("column type"))?;
+            let mut out: Vec<Option<Vec<u8>>> = Vec::with_capacity(values.len());
+            for (row, value) in values.into_iter().enumerate() {
+                let Some(ct) = value else {
+                    out.push(None);
+                    continue;
+                };
+                let integrity = || Error::Integrity {
+                    column: name.clone(),
+                    row,
+                };
+                let key_id = keyshred_core::key_id(ct).map_err(|_| integrity())?;
+                match keys.get(&subjects[row]) {
+                    Some(key) if key.key_id == key_id => {
+                        let ctx = Context {
+                            table: table.as_bytes(),
+                            column: name.as_bytes(),
+                            subject_id: &subjects[row],
+                        };
+                        let plain =
+                            keyshred_core::decrypt(&key.dek, &ctx, ct).map_err(|_| integrity())?;
+                        out.push(Some(plain));
+                    }
+                    // The value belongs to another subject in this batch.
+                    _ if live_ids.contains(&key_id) => return Err(integrity()),
+                    // No key, or a newer key for a returning subject: the key
+                    // that encrypted this value has been destroyed. (A value
+                    // moved from a subject outside this batch also lands here:
+                    // it stays unreadable, but is reported as erased.)
+                    _ => {
+                        erased[row] = true;
+                        out.push(None);
+                    }
+                }
+            }
+            columns[idx] = build_plain(kind, out, &name)?;
+            let f = &fields[idx];
+            let mut metadata = f.metadata().clone();
+            metadata.remove(META_ENCRYPTION);
+            metadata.remove(META_ORIGINAL_TYPE);
+            // Erased values are null, so the column is nullable.
+            fields[idx] = Field::new(f.name(), kind.data_type(), true).with_metadata(metadata);
+        }
+
+        let out = RecordBatch::try_new(
+            Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())),
+            columns,
+        )?;
+        self.audit
+            .append(AuditEvent {
+                actor: self.actor.clone(),
+                action: Some(Action::Decrypt),
+                table: Some(table.into()),
+                columns: Some(tp.encrypt.clone()),
+                rows: Some(batch.num_rows() as u64),
+                subjects: Some(keys.len() as u64),
+                purpose: Some(purpose.into()),
+                outcome: Some(format!(
+                    "{} rows erased",
+                    erased.iter().filter(|e| **e).count()
+                )),
+                ..AuditEvent::default()
+            })
+            .await?;
+        Ok(Decrypted {
+            batch: out,
+            erased: BooleanArray::from(erased),
+        })
+    }
+
+    /// Erase a subject: check for a legal hold, destroy the subject's key,
+    /// write an audit entry and return an erasure certificate.
+    ///
+    /// `reason` (for example an erasure-request reference) is recorded in the
+    /// audit log and the certificate; it must not be empty. Returns
+    /// [`Error::OnLegalHold`] if the subject is on hold.
+    pub async fn forget(
+        &self,
+        subject_id: &[u8],
+        reason: &str,
+    ) -> Result<ErasureCertificate, Error> {
+        if reason.trim().is_empty() {
+            return Err(Error::ReasonRequired);
+        }
+        let subject_hash = self.audit.subject_hash(subject_id);
+        if self.audit.legal_hold(&subject_hash).await?.is_some() {
+            self.audit
+                .append(AuditEvent {
+                    actor: self.actor.clone(),
+                    action: Some(Action::ForgetRefused),
+                    subject_hash: Some(subject_hash),
+                    purpose: Some(reason.into()),
+                    outcome: Some("on_legal_hold".into()),
+                    ..AuditEvent::default()
+                })
+                .await?;
+            return Err(Error::OnLegalHold);
+        }
+
+        let (outcome, key_id): (ErasureOutcome, Option<KeyId>) =
+            match self.store.destroy(subject_id).await? {
+                Destroyed::Destroyed { key_id } => (ErasureOutcome::KeyDestroyed, Some(key_id)),
+                Destroyed::NotFound => (ErasureOutcome::NoKeyFound, None),
+            };
+        let key_hex = key_id.map(|k| hex::encode(k.0));
+        let outcome_text = match outcome {
+            ErasureOutcome::KeyDestroyed => "key_destroyed",
+            ErasureOutcome::NoKeyFound => "no_key_found",
+        };
+        let record = self
+            .audit
+            .append(AuditEvent {
+                actor: self.actor.clone(),
+                action: Some(Action::Forget),
+                subject_hash: Some(subject_hash.clone()),
+                key_id: key_hex.clone(),
+                purpose: Some(reason.into()),
+                outcome: Some(outcome_text.into()),
+                ..AuditEvent::default()
+            })
+            .await?;
+
+        let mut id = [0u8; 16];
+        OsRng.try_fill_bytes(&mut id).map_err(|_| Error::Rng)?;
+        Ok(ErasureCertificate {
+            format: "keyshred-erasure-certificate".into(),
+            version: 1,
+            certificate_id: hex::encode(id),
+            erased_at: record.at.clone(),
+            outcome,
+            subject_hash,
+            key_id: key_hex,
+            actor: self.actor.clone(),
+            reason: reason.into(),
+            audit_seq: record.seq,
+            audit_hash: record.hash,
+            statement: match outcome {
+                ErasureOutcome::KeyDestroyed => STATEMENT_DESTROYED,
+                ErasureOutcome::NoKeyFound => STATEMENT_NO_KEY,
+            }
+            .into(),
+        })
+    }
+
+    /// Place a legal hold: `forget` will refuse this subject until the hold is
+    /// released. Returns `false` if an identical hold already existed.
+    pub async fn place_legal_hold(&self, subject_id: &[u8], reason: &str) -> Result<bool, Error> {
+        if reason.trim().is_empty() {
+            return Err(Error::ReasonRequired);
+        }
+        let subject_hash = self.audit.subject_hash(subject_id);
+        let hold = LegalHold {
+            reason: reason.into(),
+            actor: self.actor.clone(),
+            placed_at: crate::audit::now().1,
+        };
+        let changed = self.audit.set_hold(&subject_hash, Some(hold)).await?;
+        if changed {
+            self.audit
+                .append(AuditEvent {
+                    actor: self.actor.clone(),
+                    action: Some(Action::HoldPlaced),
+                    subject_hash: Some(subject_hash),
+                    purpose: Some(reason.into()),
+                    ..AuditEvent::default()
+                })
+                .await?;
+        }
+        Ok(changed)
+    }
+
+    /// Release a legal hold. Returns `false` if there was none.
+    pub async fn release_legal_hold(&self, subject_id: &[u8], reason: &str) -> Result<bool, Error> {
+        if reason.trim().is_empty() {
+            return Err(Error::ReasonRequired);
+        }
+        let subject_hash = self.audit.subject_hash(subject_id);
+        let changed = self.audit.set_hold(&subject_hash, None).await?;
+        if changed {
+            self.audit
+                .append(AuditEvent {
+                    actor: self.actor.clone(),
+                    action: Some(Action::HoldReleased),
+                    subject_hash: Some(subject_hash),
+                    purpose: Some(reason.into()),
+                    ..AuditEvent::default()
+                })
+                .await?;
+        }
+        Ok(changed)
+    }
+
+    /// Keys for the distinct subjects in `subjects`, keyed by subject id.
+    async fn keys_for(
+        &self,
+        subjects: &[Vec<u8>],
+        create: bool,
+    ) -> Result<HashMap<Vec<u8>, SubjectKey>, Error> {
+        let mut unique: Vec<&[u8]> = subjects.iter().map(Vec::as_slice).collect();
+        unique.sort_unstable();
+        unique.dedup();
+        let mut map = HashMap::with_capacity(unique.len());
+        if create {
+            for k in self.store.get_or_create_many(&unique).await? {
+                map.insert(k.subject_id.clone(), k);
+            }
+        } else {
+            for k in self.store.get_many(&unique).await?.into_iter().flatten() {
+                map.insert(k.subject_id.clone(), k);
+            }
+        }
+        Ok(map)
+    }
+}
+
+fn column<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a ArrayRef, Error> {
+    batch
+        .column_by_name(name)
+        .ok_or_else(|| Error::Schema(format!("column '{name}' is not in the batch")))
+}

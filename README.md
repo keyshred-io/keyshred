@@ -25,7 +25,7 @@ rewritten.
 | Path | What it is |
 |---|---|
 | [`crates/keyshred-core`](crates/keyshred-core) | The encryption format (AES-256-GCM, per-subject key, context-bound) in Rust. No I/O. |
-| [`crates/keyshred`](crates/keyshred) | The SDK. Today it re-exports the format; `Client`, policies and `forget` come next. |
+| [`crates/keyshred`](crates/keyshred) | The SDK: YAML policies, encrypt and decrypt Arrow record batches, `forget` with legal holds and erasure certificates, hash-chained audit log |
 | [`crates/keyshred-store`](crates/keyshred-store), [`crates/keyshred-kms`](crates/keyshred-kms) | Key store (local-folder backend, sharded format) and KMS (development key) |
 | [`crates/keyshred-ffi`](crates/keyshred-ffi) | C interface: `libkeyshred.a` and [`keyshred.h`](crates/keyshred-ffi/include/keyshred.h) |
 | [`crates/keyshred-cli`](crates/keyshred-cli) | The `keyshred` command: `version`, `selftest`, `dev-key` |
@@ -42,8 +42,8 @@ All in this repository, as one Rust workspace:
   MinIO) or a local folder, with Postgres and DynamoDB as optional backends.
 - **KMS**: AWS KMS, GCP KMS, Azure Key Vault, HashiCorp Vault and a
   development key.
-- **SDK**: `Client`, YAML policies, encrypt and decrypt Arrow tables,
-  `forget()`, retention and legal hold, audit log and erasure certificates.
+- **SDK additions**: scheduled retention rules, key caching, more column
+  types.
 - **Python package**: `pip install keyshred`, so extraction jobs can encrypt
   data before writing Parquet to object storage.
 - **DuckDB extension** ([keyshred-duckdb](https://github.com/keyshred-io/keyshred-duckdb)),
