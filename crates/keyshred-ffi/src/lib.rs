@@ -8,12 +8,16 @@
 //! code (`KS_OK` = 0) and never unwinds a Rust panic across the boundary. The
 //! caller owns all buffers.
 //!
-//! Today this exposes the encryption format only. It will grow to wrap the
-//! whole SDK (key lookup, caching, KMS, forget), so that nothing is
-//! reimplemented in C++. This is the only crate in the workspace that may use
-//! `unsafe`; every block carries a `// SAFETY:` comment.
+//! It exposes the encryption format (functions taking a raw DEK, for tests
+//! and other implementations) and the SDK (`client` module: a client handle
+//! with batch encrypt and decrypt, forget and legal holds), so that nothing
+//! is reimplemented in C++. This is the only crate in the workspace that may
+//! use `unsafe`; every block carries a `// SAFETY:` comment.
 
 #![deny(unsafe_op_in_unsafe_fn)]
+
+mod client;
+pub use client::*;
 
 use sdk::format::{self as core, Context, Dek, Error, KeyId, DEK_LEN, KEY_ID_LEN};
 use std::os::raw::c_char;
@@ -290,6 +294,9 @@ mod tests {
             ("KS_ERR_UNSUPPORTED_MODE", KS_ERR_UNSUPPORTED_MODE),
             ("KS_ERR_AUTHENTICATION_FAILED", KS_ERR_AUTHENTICATION_FAILED),
             ("KS_ERR_RNG", KS_ERR_RNG),
+            ("KS_ERR_LEGAL_HOLD", KS_ERR_LEGAL_HOLD),
+            ("KS_ERR_CONFIG", KS_ERR_CONFIG),
+            ("KS_ERR_KEY_ACCESS", KS_ERR_KEY_ACCESS),
             ("KS_ERR_INTERNAL", KS_ERR_INTERNAL),
         ];
         for (name, value) in expected {
