@@ -1716,7 +1716,13 @@ dependencies = [
 name = "keyshred-ffi"
 version = "0.0.1"
 dependencies = [
+ "arrow-array",
+ "arrow-schema",
  "keyshred",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]

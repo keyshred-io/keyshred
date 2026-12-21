@@ -22,3 +22,17 @@ doc = false
 [dependencies]
 # Renamed because this library's own crate name is also `keyshred`.
 sdk = { package = "keyshred", path = "../keyshred" }
+arrow-array.workspace = true
+arrow-schema.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["time", "net"] }
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[features]
+# Cloud backends, forwarded to the SDK: S3 and AWS KMS; GCS; Azure Blob.
+aws = ["sdk/aws"]
+gcp = ["sdk/gcp"]
+azure = ["sdk/azure"]
