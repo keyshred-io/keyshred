@@ -36,6 +36,10 @@ jobs:
         os: [ubuntu-latest, macos-latest]
         # Oldest supported and newest: the abi3 wheel must work on both.
         python: ["3.11", "3.14"]
+        # Both versions are covered on Linux. macOS runners are scarce, so
+        # macOS tests the newest only (one abi3 wheel serves every version).
+        exclude:
+          - { os: macos-latest, python: "3.11" }
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
