@@ -1,10 +1,13 @@
 /*
- * keyshred.h: C interface to KeyShred (encryption format v1).
+ * keyshred.h: C interface to KeyShred (encryption format v1 and the SDK).
  * Copyright 2026 DataToGo Limited. Licensed under the Apache License, Version 2.0.
  *
- * Link against libkeyshred.a (built from crates/keyshred-ffi). All functions
- * return a KS_* status code. The caller owns every buffer. Strings are passed as (pointer, length) and
- * need not be NUL-terminated.
+ * Link against libkeyshred.a (built from crates/keyshred-ffi). Functions
+ * return a KS_* status code. The format functions write into buffers the
+ * caller owns; SDK results (ks_result, certificates) are owned by the library
+ * and freed with the matching *_free function. Strings are passed as
+ * (pointer, length) and need not be NUL-terminated, except in
+ * ks_client_config and ks_client_open_local.
  */
 #ifndef KEYSHRED_H
 #define KEYSHRED_H
@@ -27,6 +30,9 @@ extern "C" {
 #define KS_ERR_UNSUPPORTED_MODE 5
 #define KS_ERR_AUTHENTICATION_FAILED 6
 #define KS_ERR_RNG 7
+#define KS_ERR_LEGAL_HOLD 8         /* the subject is on legal hold */
+#define KS_ERR_CONFIG 9             /* invalid configuration, table or column */
+#define KS_ERR_KEY_ACCESS 10        /* key store, KMS or audit log failed (or no permission) */
 #define KS_ERR_INTERNAL 99
 
 /* Library version, e.g. "0.0.1". */
@@ -54,6 +60,96 @@ int32_t ks_decrypt(const uint8_t *dek,
 
 /* Copy the 16-byte key id of a ciphertext into out, without decrypting. */
 int32_t ks_key_id(const uint8_t *ciphertext, size_t ciphertext_len, uint8_t *out);
+
+/* ------------------------------------------------------------------------
+ * SDK: client handle, batch encrypt and decrypt, forget, legal holds.
+ *
+ * Calls block until done (each client owns its own async runtime) and must
+ * not be made from inside a Tokio runtime. A client is thread-safe: many
+ * threads may use one handle at once. After a failure, ks_last_error()
+ * describes it; messages never contain plaintext, keys or subject ids.
+ * ---------------------------------------------------------------------- */
+
+typedef struct KsClient ks_client;
+typedef struct KsResult ks_result;
+
+typedef struct {
+    const char *key_store;   /* s3://, gs://, az://, file:///abs, memory:// */
+    const char *audit;       /* must differ from key_store */
+    const char *kms;         /* aws-kms://<arn>, dev:///abs (development only) */
+    const char *actor;       /* recorded in every audit entry */
+    int64_t cache_ttl_seconds;            /* < 0: default (60 s) */
+    int32_t allow_unverified_versioning;  /* non-zero: accept GCS */
+} ks_client_config;           /* strings are NUL-terminated */
+
+typedef struct {
+    const uint8_t *data;
+    size_t len;
+} ks_bytes;
+
+/* Message of the last failed call on this thread ("" if none). Valid until
+ * the next KeyShred call on the same thread. */
+const char *ks_last_error(void);
+
+/* Open a client from URLs. Free with ks_client_free. */
+int32_t ks_client_open(const ks_client_config *config, ks_client **out);
+
+/* Open a local development client in dir (key store, audit log and an
+ * unencrypted development master key). Development only. */
+int32_t ks_client_open_local(const char *dir, const char *actor, ks_client **out);
+
+/* Close a client. NULL is ignored. No other thread may be using it. */
+void ks_client_free(ks_client *client);
+
+/* Encrypt n values of one column, fetching or creating every subject's key
+ * in one call. subjects[i]: row i's subject id (UTF-8 text, decimal digits
+ * for integers, or raw bytes). No NULLs: skip those rows before calling. */
+int32_t ks_encrypt_batch(const ks_client *client,
+                         const uint8_t *table, size_t table_len,
+                         const uint8_t *column, size_t column_len,
+                         const ks_bytes *subjects, const ks_bytes *values,
+                         size_t n, ks_result **out);
+
+/* Decrypt n ciphertexts of one column. purpose (non-empty) goes to the audit
+ * log. Rows of forgotten subjects are flagged erased (empty value), not an
+ * error. A moved or altered value fails the call with
+ * KS_ERR_AUTHENTICATION_FAILED. */
+int32_t ks_decrypt_batch(const ks_client *client,
+                         const uint8_t *table, size_t table_len,
+                         const uint8_t *column, size_t column_len,
+                         const uint8_t *purpose, size_t purpose_len,
+                         const ks_bytes *subjects, const ks_bytes *ciphertexts,
+                         size_t n, ks_result **out);
+
+/* View a result without copying: value i is data[offsets[i] .. offsets[i+1]]
+ * (offsets has n + 1 entries). erased has n flags (1 = erased) for decrypt
+ * results and is NULL for encrypt results. Valid until ks_result_free. */
+int32_t ks_result_view(const ks_result *result, const uint8_t **data,
+                       const size_t **offsets, const uint8_t **erased, size_t *n);
+
+/* Free a result, overwriting its values first. NULL is ignored. */
+void ks_result_free(ks_result *result);
+
+/* Forget a subject: check legal holds, destroy the key, write the audit
+ * entry. *certificate receives the erasure certificate as JSON; free it with
+ * ks_string_free. Fails with KS_ERR_LEGAL_HOLD while a hold is active. */
+int32_t ks_forget(const ks_client *client,
+                  const uint8_t *subject_id, size_t subject_id_len,
+                  const uint8_t *reason, size_t reason_len,
+                  char **certificate);
+
+/* Free a string returned by the library. NULL is ignored. */
+void ks_string_free(char *s);
+
+/* Place or release a legal hold. *changed is 0 if nothing changed. */
+int32_t ks_legal_hold_place(const ks_client *client,
+                            const uint8_t *subject_id, size_t subject_id_len,
+                            const uint8_t *reason, size_t reason_len,
+                            int32_t *changed);
+int32_t ks_legal_hold_release(const ks_client *client,
+                              const uint8_t *subject_id, size_t subject_id_len,
+                              const uint8_t *reason, size_t reason_len,
+                              int32_t *changed);
 
 #ifdef __cplusplus
 }

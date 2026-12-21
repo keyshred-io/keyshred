@@ -1,0 +1,985 @@
+// Copyright 2026 DataToGo Limited
+// SPDX-License-Identifier: Apache-2.0
+
+//! SDK-level C interface: a client handle over the async SDK, with blocking
+//! batch encrypt and decrypt for one column, forget and legal holds.
+//!
+//! Each client owns a small Tokio runtime. Calls block the calling thread
+//! until the SDK finishes, so they must not be made from inside a Tokio
+//! runtime. A client is thread-safe: many threads may use one handle at once.
+//! Failures set a per-thread message, read with `ks_last_error`.
+
+use crate::{guarded, slice, KS_ERR_AUTHENTICATION_FAILED, KS_ERR_INTERNAL};
+use crate::{KS_ERR_INVALID_ARGUMENT, KS_ERR_RNG, KS_OK};
+use arrow_array::{Array, ArrayRef, BinaryArray, LargeBinaryArray, RecordBatch};
+use arrow_schema::{DataType, Field, Schema};
+use sdk::{Client, ClientConfig, Error, Policy, TablePolicy};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::ffi::{c_char, CStr, CString};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::runtime::Runtime;
+use zeroize::Zeroize;
+
+/// The subject is on legal hold, so it was not forgotten.
+pub const KS_ERR_LEGAL_HOLD: i32 = 8;
+/// The configuration, table or column name is invalid.
+pub const KS_ERR_CONFIG: i32 = 9;
+/// The key store, KMS or audit log failed (including missing permissions).
+pub const KS_ERR_KEY_ACCESS: i32 = 10;
+
+/// Name of the subject column in the internal one-column batches. Starts
+/// with a NUL byte, so it cannot clash with a real column name.
+const SUBJECT_COLUMN: &str = "\0keyshred.subject";
+
+thread_local! {
+    static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
+}
+
+fn set_error(message: &str) {
+    let text = CString::new(message.replace('\0', " ")).unwrap_or_default();
+    LAST_ERROR.with(|e| *e.borrow_mut() = text);
+}
+
+/// Record an SDK error and return its status code. SDK messages never
+/// contain plaintext, keys or subject ids.
+fn fail(err: Error) -> i32 {
+    set_error(&err.to_string());
+    match err {
+        Error::Integrity { .. } => KS_ERR_AUTHENTICATION_FAILED,
+        Error::OnLegalHold => KS_ERR_LEGAL_HOLD,
+        Error::PurposeRequired | Error::ReasonRequired | Error::NullSubject { .. } => {
+            KS_ERR_INVALID_ARGUMENT
+        }
+        Error::Config(_) | Error::Policy(_) | Error::Schema(_) => KS_ERR_CONFIG,
+        Error::Store(_) | Error::Kms(_) | Error::Audit(_) => KS_ERR_KEY_ACCESS,
+        Error::Format(e) => crate::code(&e),
+        Error::Rng => KS_ERR_RNG,
+        Error::Arrow(_) | Error::Internal(_) => KS_ERR_INTERNAL,
+    }
+}
+
+fn invalid(message: &str) -> i32 {
+    set_error(message);
+    KS_ERR_INVALID_ARGUMENT
+}
+
+/// The message of the last failed call on this thread, or an empty string.
+/// Valid until the next KeyShred call on the same thread.
+#[no_mangle]
+pub extern "C" fn ks_last_error() -> *const c_char {
+    LAST_ERROR.with(|e| e.borrow().as_ptr())
+}
+
+/// A client handle. Field order matters: the client is dropped before the
+/// runtime its connections belong to.
+pub struct KsClient {
+    client: Client,
+    runtime: Runtime,
+}
+
+/// Configuration for `ks_client_open`. Strings are NUL-terminated.
+#[repr(C)]
+pub struct KsClientConfig {
+    pub key_store: *const c_char,
+    pub audit: *const c_char,
+    pub kms: *const c_char,
+    pub actor: *const c_char,
+    /// Shard cache lifetime in seconds; negative for the default.
+    pub cache_ttl_seconds: i64,
+    /// Non-zero to accept stores whose versioning cannot be checked (GCS).
+    pub allow_unverified_versioning: i32,
+}
+
+/// A (pointer, length) byte string.
+#[repr(C)]
+pub struct KsBytes {
+    pub data: *const u8,
+    pub len: usize,
+}
+
+/// The values produced by a batch call, owned by the library.
+pub struct KsResult {
+    data: Vec<u8>,
+    offsets: Vec<usize>,
+    erased: Vec<u8>,
+}
+
+impl Drop for KsResult {
+    fn drop(&mut self) {
+        // Decrypted values are plaintext.
+        self.data.zeroize();
+    }
+}
+
+fn runtime() -> Result<Runtime, i32> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("keyshred")
+        // Cloud SDKs (object storage, KMS) need timers and I/O.
+        .enable_all()
+        .build()
+        .map_err(|e| {
+            set_error(&format!("cannot start runtime: {e}"));
+            KS_ERR_INTERNAL
+        })
+}
+
+/// Borrow a NUL-terminated string as UTF-8.
+///
+/// # Safety
+/// `ptr` must be null or point to a NUL-terminated string.
+unsafe fn c_str<'a>(ptr: *const c_char, what: &str) -> Result<&'a str, i32> {
+    if ptr.is_null() {
+        return Err(invalid(&format!("{what} is required")));
+    }
+    // SAFETY: non-null and NUL-terminated per the caller's contract.
+    unsafe { CStr::from_ptr(ptr) }
+        .to_str()
+        .map_err(|_| invalid(&format!("{what} is not valid UTF-8")))
+}
+
+/// Borrow a (pointer, length) string as UTF-8.
+///
+/// # Safety
+/// The pair must describe readable memory.
+unsafe fn text<'a>(ptr: *const u8, len: usize, what: &str) -> Result<&'a str, i32> {
+    // SAFETY: forwarded from this function's contract.
+    let bytes = unsafe { slice(ptr, len) }.ok_or_else(|| invalid(&format!("{what} is null")))?;
+    std::str::from_utf8(bytes).map_err(|_| invalid(&format!("{what} is not valid UTF-8")))
+}
+
+/// Borrow `n` byte strings as one Arrow binary array.
+///
+/// # Safety
+/// `items` must point to `n` `KsBytes`, each describing readable memory.
+unsafe fn binary(items: *const KsBytes, n: usize, what: &str) -> Result<ArrayRef, i32> {
+    if n == 0 {
+        return Ok(Arc::new(BinaryArray::from_iter_values(std::iter::empty::<
+            &[u8],
+        >())));
+    }
+    if items.is_null() {
+        return Err(invalid(&format!("{what} is null")));
+    }
+    // SAFETY: `items` points to `n` entries per the contract.
+    let items = unsafe { std::slice::from_raw_parts(items, n) };
+    let mut values = Vec::with_capacity(n);
+    for item in items {
+        // SAFETY: each entry describes readable memory per the contract.
+        values.push(
+            unsafe { slice(item.data, item.len) }
+                .ok_or_else(|| invalid(&format!("{what} is null")))?,
+        );
+    }
+    Ok(Arc::new(BinaryArray::from_iter_values(values)))
+}
+
+fn store_out<T>(value: T, out: *mut *mut T) -> i32 {
+    // SAFETY: `out` was checked non-null by the caller of this helper.
+    unsafe { *out = Box::into_raw(Box::new(value)) };
+    KS_OK
+}
+
+/// A one-column batch (subject, column) and a policy that encrypts `column`.
+fn one_column(
+    table: &str,
+    column: &str,
+    subjects: ArrayRef,
+    values: ArrayRef,
+) -> Result<(RecordBatch, Policy), Error> {
+    let schema = Schema::new(vec![
+        Field::new(SUBJECT_COLUMN, DataType::Binary, false),
+        Field::new(column, values.data_type().clone(), true),
+    ]);
+    let batch = RecordBatch::try_new(Arc::new(schema), vec![subjects, values])?;
+    let mut tables = BTreeMap::new();
+    tables.insert(
+        table.to_string(),
+        TablePolicy {
+            subject: SUBJECT_COLUMN.into(),
+            encrypt: vec![column.into()],
+            not_sensitive_authentication_data: Vec::new(),
+        },
+    );
+    Ok((batch, Policy::from_tables(tables)?))
+}
+
+/// Copy a binary column into a result, with per-row erased flags.
+fn collect(array: &dyn Array, erased: Vec<u8>) -> Result<KsResult, Error> {
+    let mut data = Vec::new();
+    let mut offsets = Vec::with_capacity(array.len() + 1);
+    offsets.push(0);
+    let mut push = |v: Option<&[u8]>| {
+        if let Some(v) = v {
+            data.extend_from_slice(v);
+        }
+        offsets.push(data.len());
+    };
+    if let Some(a) = array.as_any().downcast_ref::<BinaryArray>() {
+        a.iter().for_each(&mut push);
+    } else if let Some(a) = array.as_any().downcast_ref::<LargeBinaryArray>() {
+        a.iter().for_each(&mut push);
+    } else {
+        return Err(Error::Internal("unexpected result column type"));
+    }
+    Ok(KsResult {
+        data,
+        offsets,
+        erased,
+    })
+}
+
+/// Open a client from URLs (see the SDK's `ClientConfig`). On success
+/// `*out` holds a handle to free with `ks_client_free`.
+///
+/// # Safety
+/// `config` must point to a valid `KsClientConfig` and `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn ks_client_open(
+    config: *const KsClientConfig,
+    out: *mut *mut KsClient,
+) -> i32 {
+    guarded(|| {
+        if config.is_null() || out.is_null() {
+            return invalid("config and out are required");
+        }
+        // SAFETY: non-null and valid per the contract.
+        let c = unsafe { &*config };
+        // SAFETY: the strings are NUL-terminated per the contract.
+        let parsed = unsafe {
+            (|| {
+                Ok::<_, i32>((
+                    c_str(c.key_store, "key_store")?,
+                    c_str(c.audit, "audit")?,
+                    c_str(c.kms, "kms")?,
+                    c_str(c.actor, "actor")?,
+                ))
+            })()
+        };
+        let (key_store, audit, kms, actor) = match parsed {
+            Ok(v) => v,
+            Err(rc) => return rc,
+        };
+        let mut cfg = ClientConfig::new(key_store, audit, kms, actor);
+        if c.cache_ttl_seconds >= 0 {
+            cfg.cache_ttl = Duration::from_secs(c.cache_ttl_seconds as u64);
+        }
+        cfg.allow_unverified_versioning = c.allow_unverified_versioning != 0;
+        let runtime = match runtime() {
+            Ok(r) => r,
+            Err(rc) => return rc,
+        };
+        match runtime.block_on(Client::open(cfg)) {
+            Ok(client) => store_out(KsClient { client, runtime }, out),
+            Err(e) => fail(e),
+        }
+    })
+}
+
+/// Open a local development client in `dir` (key store, audit log and an
+/// unencrypted development master key). **Development only.**
+///
+/// # Safety
+/// `dir` and `actor` must be NUL-terminated strings and `out` writable.
+#[no_mangle]
+pub unsafe extern "C" fn ks_client_open_local(
+    dir: *const c_char,
+    actor: *const c_char,
+    out: *mut *mut KsClient,
+) -> i32 {
+    guarded(|| {
+        if out.is_null() {
+            return invalid("out is required");
+        }
+        // SAFETY: NUL-terminated per the contract.
+        let (dir, actor) = match unsafe { (c_str(dir, "dir"), c_str(actor, "actor")) } {
+            (Ok(d), Ok(a)) => (d, a),
+            (Err(rc), _) | (_, Err(rc)) => return rc,
+        };
+        let runtime = match runtime() {
+            Ok(r) => r,
+            Err(rc) => return rc,
+        };
+        match runtime.block_on(Client::local(dir, actor)) {
+            Ok(client) => store_out(KsClient { client, runtime }, out),
+            Err(e) => fail(e),
+        }
+    })
+}
+
+/// Close a client. Null is ignored. No other thread may be using it.
+///
+/// # Safety
+/// `client` must be null or a handle from `ks_client_open*` not yet freed.
+#[no_mangle]
+pub unsafe extern "C" fn ks_client_free(client: *mut KsClient) {
+    if client.is_null() {
+        return;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: created by Box::into_raw in ks_client_open*, freed once.
+        drop(unsafe { Box::from_raw(client) });
+    }));
+}
+
+/// Encrypt `n` values of one column. `subjects[i]` is row i's subject id
+/// (UTF-8 for text, decimal digits for integers, raw bytes for binary ids).
+/// Every row's key is fetched or created in one call. On success `*out`
+/// holds `n` ciphertexts; free it with `ks_result_free`.
+///
+/// # Safety
+/// `client` must be a live handle; `table`/`column` (pointer, length) pairs
+/// readable; `subjects` and `values` must point to `n` entries each; `out`
+/// writable.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn ks_encrypt_batch(
+    client: *const KsClient,
+    table: *const u8,
+    table_len: usize,
+    column: *const u8,
+    column_len: usize,
+    subjects: *const KsBytes,
+    values: *const KsBytes,
+    n: usize,
+    out: *mut *mut KsResult,
+) -> i32 {
+    guarded(|| {
+        if client.is_null() || out.is_null() {
+            return invalid("client and out are required");
+        }
+        // SAFETY: live handle per the contract.
+        let c = unsafe { &*client };
+        // SAFETY: forwarded from this function's contract.
+        let args = unsafe {
+            (|| {
+                Ok::<_, i32>((
+                    text(table, table_len, "table")?,
+                    text(column, column_len, "column")?,
+                    binary(subjects, n, "subject id")?,
+                    binary(values, n, "value")?,
+                ))
+            })()
+        };
+        let (table, column, subjects, values) = match args {
+            Ok(v) => v,
+            Err(rc) => return rc,
+        };
+        let run = || -> Result<KsResult, Error> {
+            let (batch, policy) = one_column(table, column, subjects, values)?;
+            let enc = c
+                .runtime
+                .block_on(c.client.encrypt(&batch, &policy, table))?;
+            let col = enc
+                .column_by_name(column)
+                .ok_or(Error::Internal("encrypted column missing"))?;
+            collect(col.as_ref(), Vec::new())
+        };
+        match run() {
+            Ok(r) => store_out(r, out),
+            Err(e) => fail(e),
+        }
+    })
+}
+
+/// Decrypt `n` ciphertexts of one column. `purpose` (non-empty) is written to
+/// the audit log. Rows whose subject has been forgotten are flagged as
+/// erased and have an empty value; they are not an error. A value moved to
+/// another table, column or subject, or altered, fails the whole call with
+/// `KS_ERR_AUTHENTICATION_FAILED`.
+///
+/// # Safety
+/// As for `ks_encrypt_batch`; `purpose` must be readable.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn ks_decrypt_batch(
+    client: *const KsClient,
+    table: *const u8,
+    table_len: usize,
+    column: *const u8,
+    column_len: usize,
+    purpose: *const u8,
+    purpose_len: usize,
+    subjects: *const KsBytes,
+    ciphertexts: *const KsBytes,
+    n: usize,
+    out: *mut *mut KsResult,
+) -> i32 {
+    guarded(|| {
+        if client.is_null() || out.is_null() {
+            return invalid("client and out are required");
+        }
+        // SAFETY: live handle per the contract.
+        let c = unsafe { &*client };
+        // SAFETY: forwarded from this function's contract.
+        let args = unsafe {
+            (|| {
+                Ok::<_, i32>((
+                    text(table, table_len, "table")?,
+                    text(column, column_len, "column")?,
+                    text(purpose, purpose_len, "purpose")?,
+                    binary(subjects, n, "subject id")?,
+                    binary(ciphertexts, n, "ciphertext")?,
+                ))
+            })()
+        };
+        let (table, column, purpose, subjects, values) = match args {
+            Ok(v) => v,
+            Err(rc) => return rc,
+        };
+        let run = || -> Result<KsResult, Error> {
+            let (batch, policy) = one_column(table, column, subjects, values)?;
+            let dec = c
+                .runtime
+                .block_on(c.client.decrypt(&batch, &policy, table, purpose))?;
+            let col = dec
+                .batch
+                .column_by_name(column)
+                .ok_or(Error::Internal("decrypted column missing"))?;
+            let erased = dec
+                .erased
+                .iter()
+                .map(|e| u8::from(e == Some(true)))
+                .collect();
+            collect(col.as_ref(), erased)
+        };
+        match run() {
+            Ok(r) => store_out(r, out),
+            Err(e) => fail(e),
+        }
+    })
+}
+
+/// View a result without copying. `*data` holds all values back to back;
+/// value i is `data[offsets[i] .. offsets[i+1]]` (`offsets` has `n + 1`
+/// entries). `*erased` has `n` flags (1 = erased) for decrypt results and
+/// is null for encrypt results. The pointers stay valid until
+/// `ks_result_free`.
+///
+/// # Safety
+/// `result` must be a live result; the out pointers must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn ks_result_view(
+    result: *const KsResult,
+    data: *mut *const u8,
+    offsets: *mut *const usize,
+    erased: *mut *const u8,
+    n: *mut usize,
+) -> i32 {
+    if result.is_null() || data.is_null() || offsets.is_null() || erased.is_null() || n.is_null() {
+        return KS_ERR_INVALID_ARGUMENT;
+    }
+    // SAFETY: all pointers checked non-null and valid per the contract.
+    unsafe {
+        let r = &*result;
+        *data = r.data.as_ptr();
+        *offsets = r.offsets.as_ptr();
+        *erased = if r.erased.is_empty() {
+            std::ptr::null()
+        } else {
+            r.erased.as_ptr()
+        };
+        *n = r.offsets.len() - 1;
+    }
+    KS_OK
+}
+
+/// Free a result, overwriting its values first. Null is ignored.
+///
+/// # Safety
+/// `result` must be null or a result not yet freed.
+#[no_mangle]
+pub unsafe extern "C" fn ks_result_free(result: *mut KsResult) {
+    if !result.is_null() {
+        // SAFETY: created by Box::into_raw, freed once.
+        drop(unsafe { Box::from_raw(result) });
+    }
+}
+
+/// Forget a subject: check for a legal hold, destroy their key and write the
+/// audit entry. On success `*certificate` holds the erasure certificate as
+/// NUL-terminated JSON; free it with `ks_string_free`. Fails with
+/// `KS_ERR_LEGAL_HOLD` while a hold is active.
+///
+/// # Safety
+/// `client` must be a live handle, the pairs readable, `certificate` writable.
+#[no_mangle]
+pub unsafe extern "C" fn ks_forget(
+    client: *const KsClient,
+    subject_id: *const u8,
+    subject_id_len: usize,
+    reason: *const u8,
+    reason_len: usize,
+    certificate: *mut *mut c_char,
+) -> i32 {
+    guarded(|| {
+        if client.is_null() || certificate.is_null() {
+            return invalid("client and certificate are required");
+        }
+        // SAFETY: live handle per the contract.
+        let c = unsafe { &*client };
+        // SAFETY: forwarded from this function's contract.
+        let (subject, reason) = match unsafe {
+            (
+                slice(subject_id, subject_id_len),
+                text(reason, reason_len, "reason"),
+            )
+        } {
+            (Some(s), Ok(r)) => (s, r),
+            (None, _) => return invalid("subject id is null"),
+            (_, Err(rc)) => return rc,
+        };
+        match c.runtime.block_on(c.client.forget(subject, reason)) {
+            Ok(cert) => {
+                let json = match serde_json::to_string(&cert) {
+                    Ok(j) => j,
+                    Err(_) => return fail(Error::Internal("certificate serialisation")),
+                };
+                match CString::new(json) {
+                    // SAFETY: `certificate` checked non-null above.
+                    Ok(s) => unsafe {
+                        *certificate = s.into_raw();
+                        KS_OK
+                    },
+                    Err(_) => fail(Error::Internal("certificate contains NUL")),
+                }
+            }
+            Err(e) => fail(e),
+        }
+    })
+}
+
+/// Free a string returned by the library. Null is ignored.
+///
+/// # Safety
+/// `s` must be null or a string from this library, not yet freed.
+#[no_mangle]
+pub unsafe extern "C" fn ks_string_free(s: *mut c_char) {
+    if !s.is_null() {
+        // SAFETY: created by CString::into_raw, freed once.
+        drop(unsafe { CString::from_raw(s) });
+    }
+}
+
+/// Shared body of the legal-hold functions.
+///
+/// # Safety
+/// As for `ks_legal_hold_place`.
+unsafe fn hold(
+    client: *const KsClient,
+    subject_id: *const u8,
+    subject_id_len: usize,
+    reason: *const u8,
+    reason_len: usize,
+    changed: *mut i32,
+    place: bool,
+) -> i32 {
+    guarded(|| {
+        if client.is_null() || changed.is_null() {
+            return invalid("client and changed are required");
+        }
+        // SAFETY: live handle per the contract.
+        let c = unsafe { &*client };
+        // SAFETY: forwarded from the caller's contract.
+        let (subject, reason) = match unsafe {
+            (
+                slice(subject_id, subject_id_len),
+                text(reason, reason_len, "reason"),
+            )
+        } {
+            (Some(s), Ok(r)) => (s, r),
+            (None, _) => return invalid("subject id is null"),
+            (_, Err(rc)) => return rc,
+        };
+        let result = if place {
+            c.runtime
+                .block_on(c.client.place_legal_hold(subject, reason))
+        } else {
+            c.runtime
+                .block_on(c.client.release_legal_hold(subject, reason))
+        };
+        match result {
+            // SAFETY: `changed` checked non-null above.
+            Ok(v) => unsafe {
+                *changed = i32::from(v);
+                KS_OK
+            },
+            Err(e) => fail(e),
+        }
+    })
+}
+
+/// Place a legal hold: `ks_forget` refuses the subject until it is released.
+/// `*changed` is 0 if an identical hold already existed.
+///
+/// # Safety
+/// `client` must be a live handle, the pairs readable, `changed` writable.
+#[no_mangle]
+pub unsafe extern "C" fn ks_legal_hold_place(
+    client: *const KsClient,
+    subject_id: *const u8,
+    subject_id_len: usize,
+    reason: *const u8,
+    reason_len: usize,
+    changed: *mut i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    unsafe {
+        hold(
+            client,
+            subject_id,
+            subject_id_len,
+            reason,
+            reason_len,
+            changed,
+            true,
+        )
+    }
+}
+
+/// Release a legal hold. `*changed` is 0 if there was none.
+///
+/// # Safety
+/// As for `ks_legal_hold_place`.
+#[no_mangle]
+pub unsafe extern "C" fn ks_legal_hold_release(
+    client: *const KsClient,
+    subject_id: *const u8,
+    subject_id_len: usize,
+    reason: *const u8,
+    reason_len: usize,
+    changed: *mut i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    unsafe {
+        hold(
+            client,
+            subject_id,
+            subject_id_len,
+            reason,
+            reason_len,
+            changed,
+            false,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr;
+
+    fn bytes(v: &[&[u8]]) -> Vec<KsBytes> {
+        v.iter()
+            .map(|b| KsBytes {
+                data: b.as_ptr(),
+                len: b.len(),
+            })
+            .collect()
+    }
+
+    fn view(r: *const KsResult) -> (Vec<Vec<u8>>, Option<Vec<u8>>) {
+        let (mut data, mut offsets, mut erased, mut n) = (ptr::null(), ptr::null(), ptr::null(), 0);
+        assert_eq!(
+            unsafe { ks_result_view(r, &mut data, &mut offsets, &mut erased, &mut n) },
+            KS_OK
+        );
+        let offsets = unsafe { std::slice::from_raw_parts(offsets, n + 1) };
+        let all = unsafe { std::slice::from_raw_parts(data, offsets[n]) };
+        let values = (0..n)
+            .map(|i| all[offsets[i]..offsets[i + 1]].to_vec())
+            .collect();
+        let erased =
+            (!erased.is_null()).then(|| unsafe { std::slice::from_raw_parts(erased, n) }.to_vec());
+        (values, erased)
+    }
+
+    fn last_error() -> String {
+        unsafe { CStr::from_ptr(ks_last_error()) }
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    struct Fixture {
+        client: *mut KsClient,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            unsafe { ks_client_free(self.client) };
+        }
+    }
+
+    fn open() -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let path = CString::new(dir.path().to_str().unwrap()).unwrap();
+        let actor = CString::new("ffi-test").unwrap();
+        let mut client = ptr::null_mut();
+        assert_eq!(
+            unsafe { ks_client_open_local(path.as_ptr(), actor.as_ptr(), &mut client) },
+            KS_OK
+        );
+        Fixture { client, _dir: dir }
+    }
+
+    fn encrypt(
+        c: *const KsClient,
+        column: &str,
+        subjects: &[&[u8]],
+        values: &[&[u8]],
+    ) -> Vec<Vec<u8>> {
+        let (s, v) = (bytes(subjects), bytes(values));
+        let mut out = ptr::null_mut();
+        let rc = unsafe {
+            ks_encrypt_batch(
+                c,
+                b"customers".as_ptr(),
+                9,
+                column.as_ptr(),
+                column.len(),
+                s.as_ptr(),
+                v.as_ptr(),
+                s.len(),
+                &mut out,
+            )
+        };
+        assert_eq!(rc, KS_OK, "{}", last_error());
+        let (values, erased) = view(out);
+        assert!(erased.is_none());
+        unsafe { ks_result_free(out) };
+        values
+    }
+
+    fn decrypt(
+        c: *const KsClient,
+        column: &str,
+        subjects: &[&[u8]],
+        cts: &[Vec<u8>],
+    ) -> Result<(Vec<Vec<u8>>, Vec<u8>), i32> {
+        let s = bytes(subjects);
+        let refs: Vec<&[u8]> = cts.iter().map(Vec::as_slice).collect();
+        let v = bytes(&refs);
+        let mut out = ptr::null_mut();
+        let purpose = b"unit test";
+        let rc = unsafe {
+            ks_decrypt_batch(
+                c,
+                b"customers".as_ptr(),
+                9,
+                column.as_ptr(),
+                column.len(),
+                purpose.as_ptr(),
+                purpose.len(),
+                s.as_ptr(),
+                v.as_ptr(),
+                s.len(),
+                &mut out,
+            )
+        };
+        if rc != KS_OK {
+            return Err(rc);
+        }
+        let (values, erased) = view(out);
+        unsafe { ks_result_free(out) };
+        Ok((values, erased.unwrap()))
+    }
+
+    #[test]
+    fn round_trip_forget_and_holds() {
+        let f = open();
+        let subjects: [&[u8]; 3] = [b"1", b"2", b"1"];
+        let cts = encrypt(
+            f.client,
+            "email",
+            &subjects,
+            &[b"ada@example.com", b"", "zoë@example.com".as_bytes()],
+        );
+        assert_eq!(cts.len(), 3);
+
+        let (plain, erased) = decrypt(f.client, "email", &subjects, &cts).unwrap();
+        assert_eq!(plain[0], b"ada@example.com");
+        assert_eq!(plain[1], b"");
+        assert_eq!(plain[2], "zoë@example.com".as_bytes());
+        assert_eq!(erased, vec![0, 0, 0]);
+
+        // Wrong column: authentication fails, no plaintext.
+        assert_eq!(
+            decrypt(f.client, "phone", &subjects, &cts).unwrap_err(),
+            KS_ERR_AUTHENTICATION_FAILED
+        );
+        // Value moved to another subject in the batch.
+        let swapped: [&[u8]; 3] = [b"2", b"1", b"1"];
+        assert_eq!(
+            decrypt(f.client, "email", &swapped, &cts).unwrap_err(),
+            KS_ERR_AUTHENTICATION_FAILED
+        );
+
+        // A legal hold blocks forget.
+        let mut changed = 0;
+        let reason = b"litigation 7";
+        assert_eq!(
+            unsafe {
+                ks_legal_hold_place(
+                    f.client,
+                    b"1".as_ptr(),
+                    1,
+                    reason.as_ptr(),
+                    reason.len(),
+                    &mut changed,
+                )
+            },
+            KS_OK
+        );
+        assert_eq!(changed, 1);
+        let mut cert = ptr::null_mut();
+        let why = b"erasure request 1";
+        assert_eq!(
+            unsafe {
+                ks_forget(
+                    f.client,
+                    b"1".as_ptr(),
+                    1,
+                    why.as_ptr(),
+                    why.len(),
+                    &mut cert,
+                )
+            },
+            KS_ERR_LEGAL_HOLD
+        );
+        assert_eq!(
+            unsafe {
+                ks_legal_hold_release(
+                    f.client,
+                    b"1".as_ptr(),
+                    1,
+                    reason.as_ptr(),
+                    reason.len(),
+                    &mut changed,
+                )
+            },
+            KS_OK
+        );
+        assert_eq!(changed, 1);
+
+        assert_eq!(
+            unsafe {
+                ks_forget(
+                    f.client,
+                    b"1".as_ptr(),
+                    1,
+                    why.as_ptr(),
+                    why.len(),
+                    &mut cert,
+                )
+            },
+            KS_OK
+        );
+        let json = unsafe { CStr::from_ptr(cert) }.to_str().unwrap().to_owned();
+        unsafe { ks_string_free(cert) };
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["outcome"], "key_destroyed");
+        assert!(
+            !json.contains("\"1\""),
+            "certificate must not hold the subject id"
+        );
+
+        let (plain, erased) = decrypt(f.client, "email", &subjects, &cts).unwrap();
+        assert_eq!(erased, vec![1, 0, 1]);
+        assert!(plain[0].is_empty() && plain[2].is_empty());
+    }
+
+    #[test]
+    fn errors_are_reported() {
+        let f = open();
+        let s = bytes(&[b"1"]);
+        let mut out = ptr::null_mut();
+        // Sensitive authentication data is refused by policy validation.
+        let rc = unsafe {
+            ks_encrypt_batch(
+                f.client,
+                b"cards".as_ptr(),
+                5,
+                b"cvv".as_ptr(),
+                3,
+                s.as_ptr(),
+                s.as_ptr(),
+                1,
+                &mut out,
+            )
+        };
+        assert_eq!(rc, KS_ERR_CONFIG);
+        assert!(last_error().contains("PCI DSS 3.3.1"));
+        // Empty purpose.
+        let rc = unsafe {
+            ks_decrypt_batch(
+                f.client,
+                b"t".as_ptr(),
+                1,
+                b"c".as_ptr(),
+                1,
+                b"".as_ptr(),
+                0,
+                s.as_ptr(),
+                s.as_ptr(),
+                1,
+                &mut out,
+            )
+        };
+        assert_eq!(rc, KS_ERR_INVALID_ARGUMENT);
+        // Null client.
+        let rc = unsafe {
+            ks_encrypt_batch(
+                ptr::null(),
+                b"t".as_ptr(),
+                1,
+                b"c".as_ptr(),
+                1,
+                s.as_ptr(),
+                s.as_ptr(),
+                1,
+                &mut out,
+            )
+        };
+        assert_eq!(rc, KS_ERR_INVALID_ARGUMENT);
+        // Empty batch is fine.
+        let rc = unsafe {
+            ks_encrypt_batch(
+                f.client,
+                b"t".as_ptr(),
+                1,
+                b"c".as_ptr(),
+                1,
+                ptr::null(),
+                ptr::null(),
+                0,
+                &mut out,
+            )
+        };
+        assert_eq!(rc, KS_OK, "{}", last_error());
+        assert_eq!(view(out).0.len(), 0);
+        unsafe { ks_result_free(out) };
+    }
+
+    #[test]
+    fn shared_across_threads() {
+        let f = open();
+        let addr = f.client as usize;
+        std::thread::scope(|scope| {
+            for t in 0..4 {
+                scope.spawn(move || {
+                    let c = addr as *const KsClient;
+                    let ids: Vec<Vec<u8>> = (0..50)
+                        .map(|i| format!("{}", t * 1000 + i).into_bytes())
+                        .collect();
+                    let subjects: Vec<&[u8]> = ids.iter().map(Vec::as_slice).collect();
+                    let cts = encrypt(c, "name", &subjects, &subjects);
+                    let (plain, _) = decrypt(c, "name", &subjects, &cts).unwrap();
+                    assert_eq!(plain, ids);
+                });
+            }
+        });
+    }
+}
