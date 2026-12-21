@@ -1,0 +1,36 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "keyshred"
+description = "Crypto-shredding for the lakehouse: per-subject encryption of personal data, erased by destroying the key."
+readme = "README.md"
+license = "Apache-2.0"
+# Copies of the repository LICENSE and NOTICE (CI checks they match).
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "DataToGo Limited", email = "hello@keyshred.io" }]
+requires-python = ">=3.11"
+dependencies = ["pyarrow>=14"]
+dynamic = ["version"]
+keywords = ["gdpr", "crypto-shredding", "encryption", "parquet", "arrow", "lakehouse", "privacy"]
+classifiers = [
+  "Development Status :: 2 - Pre-Alpha",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Rust",
+  "Topic :: Security :: Cryptography",
+  "Topic :: Database",
+]
+
+[project.urls]
+Homepage = "https://keyshred.io"
+Repository = "https://github.com/keyshred-io/keyshred"
+Issues = "https://github.com/keyshred-io/keyshred/issues"
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[tool.maturin]
+module-name = "keyshred._keyshred"
+features = ["pyo3/extension-module"]

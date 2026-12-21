@@ -1,0 +1,325 @@
+// Copyright 2026 DataToGo Limited
+// SPDX-License-Identifier: Apache-2.0
+
+//! Python bindings for the KeyShred SDK, exposed as `keyshred._keyshred` and
+//! re-exported by the `keyshred` Python package.
+//!
+//! Arrow data crosses the boundary through the Arrow PyCapsule interface, so
+//! any pyarrow, Polars or DuckDB object that exports Arrow data is accepted.
+//! Results are returned as `pyarrow.Table`. The async SDK runs on a small
+//! Tokio runtime owned by each client, with the GIL released.
+
+#![forbid(unsafe_code)]
+
+use arrow_array::{BooleanArray, RecordBatch};
+use arrow_schema::{Field, Schema, SchemaRef};
+use keyshred::{Client as SdkClient, Error as SdkError, Policy as SdkPolicy};
+use pyo3::create_exception;
+use pyo3::exceptions::{PyException, PyTypeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyBytes, PyInt, PyString};
+use pyo3_arrow::input::AnyRecordBatch;
+use pyo3_arrow::PyTable;
+use std::sync::Arc;
+use tokio::runtime::Runtime;
+
+create_exception!(
+    _keyshred,
+    KeyShredError,
+    PyException,
+    "Base class for KeyShred errors."
+);
+create_exception!(
+    _keyshred,
+    PolicyError,
+    KeyShredError,
+    "The policy is invalid, or the data does not match it."
+);
+create_exception!(
+    _keyshred,
+    IntegrityError,
+    KeyShredError,
+    "A value failed authentication: it was moved from another table, column or row, or altered."
+);
+create_exception!(
+    _keyshred,
+    LegalHoldError,
+    KeyShredError,
+    "The subject is on legal hold, so it cannot be forgotten."
+);
+
+fn to_py(err: SdkError) -> PyErr {
+    let msg = err.to_string();
+    match err {
+        SdkError::Policy(_) | SdkError::Schema(_) | SdkError::NullSubject { .. } => {
+            PolicyError::new_err(msg)
+        }
+        SdkError::Integrity { .. } => IntegrityError::new_err(msg),
+        SdkError::OnLegalHold => LegalHoldError::new_err(msg),
+        SdkError::PurposeRequired | SdkError::ReasonRequired => PyValueError::new_err(msg),
+        _ => KeyShredError::new_err(msg),
+    }
+}
+
+/// Canonical subject id bytes from a Python value: `str` as UTF-8, `bytes`
+/// as-is, `int` as decimal digits (the same rule as integer subject columns).
+fn subject_bytes(value: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
+    if value.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(
+            "subject id must be str, int or bytes, not bool",
+        ));
+    }
+    if let Ok(s) = value.cast::<PyString>() {
+        return Ok(s.to_str()?.as_bytes().to_vec());
+    }
+    if let Ok(b) = value.cast::<PyBytes>() {
+        return Ok(b.as_bytes().to_vec());
+    }
+    if value.is_instance_of::<PyInt>() {
+        return Ok(value.str()?.to_str()?.as_bytes().to_vec());
+    }
+    Err(PyTypeError::new_err("subject id must be str, int or bytes"))
+}
+
+/// A KeyShred policy: which column identifies the subject and which columns
+/// to encrypt, per table.
+#[pyclass(frozen, module = "keyshred")]
+struct Policy {
+    inner: SdkPolicy,
+}
+
+#[pymethods]
+impl Policy {
+    /// Parse and validate a policy from YAML text.
+    #[staticmethod]
+    fn from_yaml(text: &str) -> PyResult<Self> {
+        Ok(Policy {
+            inner: SdkPolicy::from_yaml(text).map_err(to_py)?,
+        })
+    }
+
+    /// Read, parse and validate a policy file.
+    #[staticmethod]
+    fn from_yaml_file(path: std::path::PathBuf) -> PyResult<Self> {
+        Ok(Policy {
+            inner: SdkPolicy::from_yaml_file(path).map_err(to_py)?,
+        })
+    }
+
+    /// Names of the tables in the policy.
+    #[getter]
+    fn table_names(&self) -> Vec<String> {
+        self.inner.table_names().map(String::from).collect()
+    }
+
+    fn __repr__(&self) -> String {
+        format!("Policy(tables={:?})", self.table_names())
+    }
+}
+
+/// Encrypts, decrypts and forgets, with a key store and an audit log.
+#[pyclass(frozen, module = "keyshred")]
+struct Client {
+    inner: Arc<SdkClient>,
+    runtime: Runtime,
+}
+
+fn runtime() -> PyResult<Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("keyshred")
+        .build()
+        .map_err(|e| KeyShredError::new_err(format!("cannot start runtime: {e}")))
+}
+
+/// Apply `f` to every batch; with no batches, to an empty batch, so the
+/// result still has the transformed schema.
+fn map_batches(
+    batches: Vec<RecordBatch>,
+    schema: SchemaRef,
+    mut f: impl FnMut(&RecordBatch) -> Result<RecordBatch, SdkError>,
+) -> Result<(Vec<RecordBatch>, SchemaRef), SdkError> {
+    if batches.is_empty() {
+        let out = f(&RecordBatch::new_empty(schema))?;
+        let schema = out.schema();
+        return Ok((vec![], schema));
+    }
+    let out: Vec<RecordBatch> = batches.iter().map(&mut f).collect::<Result<_, _>>()?;
+    let schema = out[0].schema();
+    Ok((out, schema))
+}
+
+#[pymethods]
+impl Client {
+    /// A local **development** client: key store, audit log and an
+    /// unencrypted development master key, all under `path`.
+    #[staticmethod]
+    #[pyo3(signature = (path, actor))]
+    fn local(py: Python<'_>, path: std::path::PathBuf, actor: String) -> PyResult<Self> {
+        let runtime = runtime()?;
+        let inner = py
+            .detach(|| runtime.block_on(SdkClient::local(&path, actor)))
+            .map_err(to_py)?;
+        Ok(Client {
+            inner: Arc::new(inner),
+            runtime,
+        })
+    }
+
+    /// Encrypt the policy's columns for `table_name`. Accepts any Arrow table,
+    /// record batch or stream (pyarrow, Polars, DuckDB); returns a
+    /// `pyarrow.Table`.
+    #[pyo3(signature = (data, policy, table_name))]
+    fn encrypt<'py>(
+        &self,
+        py: Python<'py>,
+        data: AnyRecordBatch,
+        policy: &Policy,
+        table_name: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let (batches, schema) = data.into_table()?.into_inner();
+        let (out, schema) = py
+            .detach(|| {
+                map_batches(batches, schema, |b| {
+                    self.runtime
+                        .block_on(self.inner.encrypt(b, &policy.inner, table_name))
+                })
+            })
+            .map_err(to_py)?;
+        PyTable::try_new(out, schema)?.into_pyarrow(py)
+    }
+
+    /// Decrypt the policy's columns for `table_name`. `purpose` (why plaintext
+    /// is needed) is written to the audit log. Values of forgotten subjects
+    /// become null; pass `erased_column` to add a boolean column that marks
+    /// those rows. Returns a `pyarrow.Table`.
+    #[pyo3(signature = (data, policy, table_name, purpose, erased_column = None))]
+    fn decrypt<'py>(
+        &self,
+        py: Python<'py>,
+        data: AnyRecordBatch,
+        policy: &Policy,
+        table_name: &str,
+        purpose: &str,
+        erased_column: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let (batches, schema) = data.into_table()?.into_inner();
+        let (out, schema) = py
+            .detach(|| {
+                map_batches(batches, schema, |b| {
+                    let d = self.runtime.block_on(self.inner.decrypt(
+                        b,
+                        &policy.inner,
+                        table_name,
+                        purpose,
+                    ))?;
+                    match &erased_column {
+                        None => Ok(d.batch),
+                        Some(name) => with_column(&d.batch, name, d.erased),
+                    }
+                })
+            })
+            .map_err(to_py)?;
+        PyTable::try_new(out, schema)?.into_pyarrow(py)
+    }
+
+    /// Erase a subject: check for a legal hold, destroy the key, write an
+    /// audit entry and return the erasure certificate as a dict.
+    /// `subject_id` is a str, int or bytes, as in the subject column.
+    #[pyo3(signature = (subject_id, reason))]
+    fn forget<'py>(
+        &self,
+        py: Python<'py>,
+        subject_id: &Bound<'py, PyAny>,
+        reason: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let subject = subject_bytes(subject_id)?;
+        let cert = py
+            .detach(|| self.runtime.block_on(self.inner.forget(&subject, reason)))
+            .map_err(to_py)?;
+        py.import("json")?.call_method1("loads", (cert.to_json(),))
+    }
+
+    /// Place a legal hold; `forget` refuses the subject until it is released.
+    /// Returns False if an identical hold already existed.
+    #[pyo3(signature = (subject_id, reason))]
+    fn place_legal_hold(
+        &self,
+        py: Python<'_>,
+        subject_id: &Bound<'_, PyAny>,
+        reason: &str,
+    ) -> PyResult<bool> {
+        let subject = subject_bytes(subject_id)?;
+        py.detach(|| {
+            self.runtime
+                .block_on(self.inner.place_legal_hold(&subject, reason))
+        })
+        .map_err(to_py)
+    }
+
+    /// Release a legal hold. Returns False if there was none.
+    #[pyo3(signature = (subject_id, reason))]
+    fn release_legal_hold(
+        &self,
+        py: Python<'_>,
+        subject_id: &Bound<'_, PyAny>,
+        reason: &str,
+    ) -> PyResult<bool> {
+        let subject = subject_bytes(subject_id)?;
+        py.detach(|| {
+            self.runtime
+                .block_on(self.inner.release_legal_hold(&subject, reason))
+        })
+        .map_err(to_py)
+    }
+
+    /// Check the audit log's hash chain; returns the number of entries.
+    fn verify_audit(&self, py: Python<'_>) -> PyResult<u64> {
+        py.detach(|| self.runtime.block_on(self.inner.audit().verify()))
+            .map_err(to_py)
+    }
+
+    /// All audit-log entries, oldest first, as dicts.
+    fn audit_entries<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let entries = py
+            .detach(|| self.runtime.block_on(self.inner.audit().entries()))
+            .map_err(to_py)?;
+        let json =
+            serde_json::to_string(&entries).map_err(|e| KeyShredError::new_err(e.to_string()))?;
+        py.import("json")?.call_method1("loads", (json,))
+    }
+}
+
+/// `batch` with a boolean column appended.
+fn with_column(
+    batch: &RecordBatch,
+    name: &str,
+    values: BooleanArray,
+) -> Result<RecordBatch, SdkError> {
+    let schema = batch.schema();
+    if schema.column_with_name(name).is_some() {
+        return Err(SdkError::Schema(format!("column '{name}' already exists")));
+    }
+    let mut fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+    fields.push(Field::new(name, arrow_schema::DataType::Boolean, false));
+    let mut columns = batch.columns().to_vec();
+    columns.push(Arc::new(values));
+    Ok(RecordBatch::try_new(
+        Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())),
+        columns,
+    )?)
+}
+
+/// Native module behind the `keyshred` Python package.
+#[pymodule]
+fn _keyshred(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    m.add_class::<Client>()?;
+    m.add_class::<Policy>()?;
+    let py = m.py();
+    m.add("KeyShredError", py.get_type::<KeyShredError>())?;
+    m.add("PolicyError", py.get_type::<PolicyError>())?;
+    m.add("IntegrityError", py.get_type::<IntegrityError>())?;
+    m.add("LegalHoldError", py.get_type::<LegalHoldError>())?;
+    Ok(())
+}

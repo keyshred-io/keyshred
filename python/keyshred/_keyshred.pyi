@@ -1,0 +1,47 @@
+# Copyright 2026 DataToGo Limited
+# SPDX-License-Identifier: Apache-2.0
+"""Type stubs for the native module."""
+
+from os import PathLike
+from typing import Any
+
+import pyarrow as pa
+
+__version__: str
+
+class KeyShredError(Exception): ...
+class PolicyError(KeyShredError): ...
+class IntegrityError(KeyShredError): ...
+class LegalHoldError(KeyShredError): ...
+
+SubjectId = str | int | bytes
+
+class Policy:
+    @staticmethod
+    def from_yaml(text: str) -> Policy: ...
+    @staticmethod
+    def from_yaml_file(path: str | PathLike[str]) -> Policy: ...
+    @property
+    def table_names(self) -> list[str]: ...
+
+class Client:
+    @staticmethod
+    def local(path: str | PathLike[str], actor: str) -> Client:
+        """Development client: store, audit log and an unencrypted dev master key under path."""
+    def encrypt(self, data: Any, policy: Policy, table_name: str) -> pa.Table:
+        """Encrypt the policy's columns. data: any Arrow table, batch or stream."""
+    def decrypt(
+        self,
+        data: Any,
+        policy: Policy,
+        table_name: str,
+        purpose: str,
+        erased_column: str | None = None,
+    ) -> pa.Table:
+        """Decrypt; forgotten subjects' values become null (flagged in erased_column if given)."""
+    def forget(self, subject_id: SubjectId, reason: str) -> dict[str, Any]:
+        """Destroy the subject's key; returns the erasure certificate."""
+    def place_legal_hold(self, subject_id: SubjectId, reason: str) -> bool: ...
+    def release_legal_hold(self, subject_id: SubjectId, reason: str) -> bool: ...
+    def verify_audit(self) -> int: ...
+    def audit_entries(self) -> list[dict[str, Any]]: ...
