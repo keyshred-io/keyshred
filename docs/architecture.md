@@ -166,6 +166,8 @@ authorised session and ciphertext to everyone else.
 - The SDK: `Client` (encrypt and decrypt Arrow record batches, `forget`, legal
   holds), YAML policies, erased semantics, erasure certificates and the
   hash-chained audit log (local folder).
+- The Python package (`python/`) over the SDK, with an end-to-end Parquet
+  test and a wheel-building workflow.
 - `keyshred-cli`: `version`, `selftest`, `dev-key`.
 - `migrations/0001_init.sql`: the schema of the optional Postgres backend.
 

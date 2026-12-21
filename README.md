@@ -27,6 +27,7 @@ rewritten.
 | [`crates/keyshred-core`](crates/keyshred-core) | The encryption format (AES-256-GCM, per-subject key, context-bound) in Rust. No I/O. |
 | [`crates/keyshred`](crates/keyshred) | The SDK: YAML policies, encrypt and decrypt Arrow record batches, `forget` with legal holds and erasure certificates, hash-chained audit log |
 | [`crates/keyshred-store`](crates/keyshred-store), [`crates/keyshred-kms`](crates/keyshred-kms) | Key store (local-folder backend, sharded format) and KMS (development key) |
+| [`python/`](python) | The Python package (`keyshred`, not yet on PyPI): encrypt and decrypt pyarrow, Polars or DuckDB data, `forget`, legal holds |
 | [`crates/keyshred-ffi`](crates/keyshred-ffi) | C interface: `libkeyshred.a` and [`keyshred.h`](crates/keyshred-ffi/include/keyshred.h) |
 | [`crates/keyshred-cli`](crates/keyshred-cli) | The `keyshred` command: `version`, `selftest`, `dev-key` |
 | [`docs/spec/encryption-format.md`](docs/spec/encryption-format.md), [`docs/spec/key-store-format.md`](docs/spec/key-store-format.md) | Byte-level formats of encrypted values and of the key store: the contract between implementations |
@@ -44,8 +45,8 @@ All in this repository, as one Rust workspace:
   development key.
 - **SDK additions**: scheduled retention rules, key caching, more column
   types.
-- **Python package**: `pip install keyshred`, so extraction jobs can encrypt
-  data before writing Parquet to object storage.
+- **Python package on PyPI**: `pip install keyshred`, once the first release
+  is published.
 - **DuckDB extension** ([keyshred-duckdb](https://github.com/keyshred-io/keyshred-duckdb)),
   linking the same Rust core, so files written from Python decrypt in DuckDB
   and the other way round.
@@ -71,6 +72,14 @@ cargo run -p keyshred-cli -- selftest
 `cargo build --release -p keyshred-ffi` produces `libkeyshred.a` for linking
 into C and C++ code. `scripts/ffi-smoke.sh` builds it and links a small C test
 program against it.
+
+Python package, in a virtualenv with `maturin`, `pyarrow` and `pytest`:
+
+```bash
+maturin build --release --manifest-path python/Cargo.toml --out dist
+pip install --no-deps --find-links dist keyshred
+python -I -m pytest -q python/tests
+```
 
 Optional: `docker compose -f docker-compose.dev.yml up -d` starts Postgres and
 a Vault dev server for work on the Postgres backend and Vault KMS provider.

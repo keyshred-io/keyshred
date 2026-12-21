@@ -1,0 +1,100 @@
+# Python package: test on every change, build wheels, and publish only when a
+# maintainer runs this workflow by hand and approves the environment.
+name: Python
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish the built wheels"
+        type: choice
+        options: [none, testpypi, pypi]
+        default: none
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        # Oldest supported and newest: the abi3 wheel must work on both.
+        python: ["3.11", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Licence copies match the repository
+        run: cmp LICENSE python/LICENSE && cmp NOTICE python/NOTICE
+      - name: Build and install the wheel
+        run: |
+          python -m pip install "maturin>=1.9,<2" "pyarrow>=14" "pytest>=8"
+          maturin build --release --manifest-path python/Cargo.toml --out dist
+          python -m pip install --no-deps --no-index --find-links dist keyshred
+      - name: Test
+        # -I: import the installed package, not the source folder.
+        run: python -I -m pytest -q python/tests
+
+  wheels:
+    needs: test
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-latest, target: x86_64, manylinux: "2_28" }
+          - { runner: ubuntu-latest, target: aarch64, manylinux: "2_28" }
+          - { runner: macos-latest, target: x86_64-apple-darwin }
+          - { runner: macos-latest, target: aarch64-apple-darwin }
+          - { runner: windows-latest, target: x64 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: python
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux || 'auto' }}
+          args: --release --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.runner }}-${{ matrix.target }}
+          path: python/dist
+
+  sdist:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: python
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: python/dist
+
+  publish:
+    # Only on a manual run with publish != none. The GitHub environment
+    # (testpypi or pypi) should require a maintainer's approval.
+    if: github.event_name == 'workflow_dispatch' && inputs.publish != 'none'
+    needs: [wheels, sdist]
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.publish }}
+    permissions:
+      id-token: write # PyPI Trusted Publishing (OIDC); no stored API token
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: ${{ inputs.publish == 'testpypi' && 'https://test.pypi.org/legacy/' || 'https://upload.pypi.org/legacy/' }}
