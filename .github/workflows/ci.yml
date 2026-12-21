@@ -25,3 +25,18 @@ jobs:
       - run: cargo run -p keyshred-cli -- selftest
       - name: Link libkeyshred.a from C
         run: scripts/ffi-smoke.sh
+      - name: Check shard vectors with an independent Python implementation
+        run: |
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip install --quiet cryptography==46.0.7
+          /tmp/venv/bin/python -I scripts/verify_shard_vectors.py
+
+  msrv:
+    # Builds and tests with the minimum supported Rust version from Cargo.toml
+    # (rust-version), using the committed Cargo.lock. Keep the two in sync.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89
+      - run: cargo test --all --locked
+      - run: cargo run --locked -p keyshred-cli -- selftest

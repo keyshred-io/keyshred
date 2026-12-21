@@ -30,18 +30,22 @@ Files encrypted from Python decrypt in DuckDB and the other way round.
 KMS master key                 never leaves the KMS
   └─ shard key (one per key-store shard)
        wrapped by the master key; one KMS call per shard read
-       └─ subject DEK (one per data subject)
-            wrapped locally by the shard key with AES-256; no KMS call
+       └─ shard body: every subject's DEK, key id and subject id,
+            sealed with the shard key (AES-256-GCM); no KMS call
 ```
 
 - Each data subject gets a 256-bit **DEK** from the OS CSPRNG.
 - One KMS call per subject would not scale (cost, latency, rate limits), and
   one KMS key per subject would cost about $1 per subject per month on AWS.
   The shard layer keeps KMS calls proportional to the number of shards read.
-- Forget deletes the subject's wrapped DEK. Neither the shard key nor the
-  master key needs to change.
-- Rotating the master key re-wraps shard keys only. Data in the lake is never
-  rewritten.
+- Forget removes the subject's entry and re-seals the shard under a **new
+  shard key**. The destroyed DEK then survives only in old copies of the file,
+  sealed by a shard key that exists only (KMS-wrapped) in those copies.
+- Rotating the master key (planned) re-wraps shard keys only, and destroying
+  old master-key versions makes every old shard copy unreadable. Data in the
+  lake is never rewritten.
+- The byte layout is specified in
+  [spec/key-store-format.md](spec/key-store-format.md).
 
 ## Key store
 
@@ -59,15 +63,15 @@ Every backend must provide:
 ```
 s3://<org>-keyshred-keys/      separate bucket, versioning OFF, own IAM policy
   v1/meta.json                 format version, shard count, KMS key reference
-  v1/shards/0000.ks … 4095.ks  wrapped DEKs; shard = hash(subject_id) mod N
+  v1/shards/0000.ks … 4095.ks  sealed shards; shard = SHA-256(label||subject_id) mod N
 s3://<org>-keyshred-audit/     separate bucket with Object Lock (write-once)
 ```
 
 - **Create**: read the shard, add the entry, write it back with a conditional
   write (`If-Match` on the ETag, or `If-None-Match` for a new shard), and
   retry on conflict. AWS S3, GCS, Azure Blob and MinIO all support this.
-- **Forget**: rewrite the shard without the entry, using the same conditional
-  write.
+- **Forget**: rewrite the shard without the entry, under a new shard key,
+  using the same conditional write.
 - **Startup check**: KeyShred verifies that versioning (and, where the
   provider exposes it, soft delete) is off on the key bucket, and refuses to
   run otherwise.
@@ -78,8 +82,8 @@ s3://<org>-keyshred-audit/     separate bucket with Object Lock (write-once)
   path.
 
 Trade-offs: the first read of a shard costs tens of milliseconds; heavy
-concurrent creates in one shard cause retries; reading a shard loads other
-subjects' wrapped keys into memory (still wrapped).
+concurrent creates in one shard cause retries; reading a shard decrypts the
+DEKs of every subject in it into memory.
 
 ### Optional backends
 
@@ -156,8 +160,10 @@ authorised session and ciphertext to everyone else.
 
 - The workspace layout above. `keyshred-core` implements format v1 with unit
   and test-vector tests. `keyshred-ffi` builds `libkeyshred.a` and exposes the
-  format to C. The SDK re-exports the format; `keyshred-store` and
-  `keyshred-kms` are skeletons.
+  format to C.
+- The key hierarchy and shard format, the `KeyStore`, `BlobStore` and `Kms`
+  traits, the local-folder backend and the development KMS. The SDK
+  re-exports them.
 - `keyshred-cli`: `version`, `selftest`, `dev-key`.
 - `migrations/0001_init.sql`: the schema of the optional Postgres backend.
 
