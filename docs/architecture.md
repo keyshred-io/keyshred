@@ -154,8 +154,10 @@ authorised session and ciphertext to everyone else.
 
 ## What exists today
 
-- `keyshred-core`: format v1, unit and test-vector tests, and a C interface
-  (`src/ffi.rs`) that will move to `keyshred-ffi`.
+- The workspace layout above. `keyshred-core` implements format v1 with unit
+  and test-vector tests. `keyshred-ffi` builds `libkeyshred.a` and exposes the
+  format to C. The SDK re-exports the format; `keyshred-store` and
+  `keyshred-kms` are skeletons.
 - `keyshred-cli`: `version`, `selftest`, `dev-key`.
 - `migrations/0001_init.sql`: the schema of the optional Postgres backend.
 
