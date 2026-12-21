@@ -1,0 +1,12 @@
+[package]
+name = "keyshred-store"
+description = "KeyShred key store: wrapped per-subject keys in object storage, a local folder or a database"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]

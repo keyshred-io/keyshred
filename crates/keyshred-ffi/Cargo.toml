@@ -1,0 +1,24 @@
+[package]
+name = "keyshred-ffi"
+description = "C interface to the KeyShred SDK (libkeyshred.a and keyshred.h)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+# Distributed as a static library on GitHub Releases, not on crates.io.
+publish = false
+
+[lib]
+# Produces libkeyshred.a for the C++ DuckDB extension and other C/C++ callers.
+name = "keyshred"
+crate-type = ["staticlib"]
+# Same crate name as the SDK, so only one can be in `cargo doc`. The C API is
+# documented in include/keyshred.h.
+doc = false
+
+[dependencies]
+# Renamed because this library's own crate name is also `keyshred`.
+sdk = { package = "keyshred", path = "../keyshred" }

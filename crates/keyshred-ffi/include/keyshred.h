@@ -1,9 +1,9 @@
 /*
- * keyshred.h: C interface to keyshred-core (encryption format v1).
+ * keyshred.h: C interface to KeyShred (encryption format v1).
  * Copyright 2026 DataToGo Limited. Licensed under the Apache License, Version 2.0.
  *
- * Link against libkeyshred_core.a. All functions return a KS_* status code.
- * The caller owns every buffer. Strings are passed as (pointer, length) and
+ * Link against libkeyshred.a (built from crates/keyshred-ffi). All functions
+ * return a KS_* status code. The caller owns every buffer. Strings are passed as (pointer, length) and
  * need not be NUL-terminated.
  */
 #ifndef KEYSHRED_H
