@@ -11,7 +11,7 @@ use crate::columns::{
     build_plain, bytes_of, encrypted_metadata, subject_ids, Plain, META_ENCRYPTION,
     META_ORIGINAL_TYPE,
 };
-use crate::{Error, Policy};
+use crate::{ClientConfig, Error, Policy};
 use arrow_array::{ArrayRef, BooleanArray, LargeBinaryArray, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use keyshred_core::{Context, KeyId};
@@ -66,6 +66,29 @@ impl Client {
         let audit_blobs: Arc<dyn BlobStore> = Arc::new(LocalFolder::new(dir.join("audit")));
         let audit = AuditLog::open_or_init(audit_blobs, kms).await?;
         Ok(Self::new(Arc::new(store), audit, actor))
+    }
+
+    /// Open a client from a [`ClientConfig`]: key store and audit log on
+    /// object storage or local folders, protected by a KMS. Creates the key
+    /// store and audit log if they do not exist.
+    pub async fn open(config: ClientConfig) -> Result<Self, Error> {
+        if config.key_store.trim_end_matches('/') == config.audit.trim_end_matches('/') {
+            return Err(Error::Config(
+                "the key store and the audit log must be in different locations".into(),
+            ));
+        }
+        // Parse every location before the first side effect.
+        let blobs =
+            crate::config::blob_store(&config.key_store, config.allow_unverified_versioning)?;
+        // The audit log is append-only by design; versioning or Object Lock
+        // there is welcome, so it is not checked.
+        let audit_blobs = crate::config::blob_store(&config.audit, true)?;
+        let kms = crate::config::kms(&config.kms).await?;
+        let store = ShardedKeyStore::open_or_init(blobs, kms.clone(), config.shard_count)
+            .await?
+            .with_cache_ttl(config.cache_ttl);
+        let audit = AuditLog::open_or_init(audit_blobs, kms).await?;
+        Ok(Self::new(Arc::new(store), audit, config.actor))
     }
 
     /// The audit log.

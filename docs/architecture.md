@@ -72,11 +72,18 @@ s3://<org>-keyshred-audit/     separate bucket with Object Lock (write-once)
   retry on conflict. AWS S3, GCS, Azure Blob and MinIO all support this.
 - **Forget**: rewrite the shard without the entry, under a new shard key,
   using the same conditional write.
-- **Startup check**: KeyShred verifies that versioning (and, where the
-  provider exposes it, soft delete) is off on the key bucket, and refuses to
-  run otherwise.
-- **Bulk reads** touch at most N shards, which are cached, not one object per
-  subject.
+- **Startup check**: before the first write, KeyShred overwrites a probe
+  object (`v1/.versioning-probe`) and refuses to run if the provider returns
+  an object version id, which means versioning is on. This works on S3 and
+  S3-compatible stores and on Azure Blob. GCS returns a generation for every
+  object, so the check cannot tell; the operator must confirm that versioning
+  and soft delete are off (`allow_unverified_versioning`). Soft delete, AWS
+  Backup and replication are not visible to the probe and must be checked per
+  provider.
+- **Bulk reads** touch at most N shards, not one object per subject. Shards
+  are cached for a TTL (default 60 seconds). Only hits are served from the
+  cache; a missing subject triggers a fresh read, and every write starts from
+  a fresh read and invalidates the cached shard.
 - The same shard format runs on a **local folder** (`~/.keyshred/`) for
   laptops, the quickstart and tests, so laptop and production share one code
   path.
@@ -165,7 +172,12 @@ authorised session and ciphertext to everyone else.
   traits, the local-folder backend and the development KMS.
 - The SDK: `Client` (encrypt and decrypt Arrow record batches, `forget`, legal
   holds), YAML policies, erased semantics, erasure certificates and the
-  hash-chained audit log (local folder).
+  hash-chained audit log. `Client::open` takes URLs for the key store, audit
+  log and KMS.
+- The object-storage backend (S3 and S3-compatible, GCS, Azure Blob, through
+  the `object_store` crate) with conditional writes, the versioning check and
+  the shard cache, and the AWS KMS provider. Live tests run against emulators
+  (`scripts/test-object-storage.sh`).
 - The Python package (`python/`) over the SDK, with an end-to-end Parquet
   test and a wheel-building workflow.
 - `keyshred-cli`: `version`, `selftest`, `dev-key`.

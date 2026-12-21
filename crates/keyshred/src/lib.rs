@@ -35,12 +35,14 @@ pub mod audit;
 mod certificate;
 mod client;
 mod columns;
+mod config;
 mod policy;
 
 pub use audit::{Action, AuditLog, AuditRecord, LegalHold};
 pub use certificate::{ErasureCertificate, ErasureOutcome};
 pub use client::{Client, Decrypted};
 pub use columns::{ENCRYPTION_V1, META_ENCRYPTION, META_ORIGINAL_TYPE};
+pub use config::ClientConfig;
 pub use policy::{looks_like_sad, Policy, TablePolicy};
 
 /// The KeyShred encryption format (version 1): per-value AES-256-GCM bound to
@@ -56,6 +58,9 @@ pub use keyshred_kms as kms;
 /// Errors from the SDK. Messages never contain plaintext, keys or subject ids.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// The client configuration is invalid (for example an unsupported URL).
+    #[error("configuration error: {0}")]
+    Config(String),
     /// The policy is invalid or does not cover the table.
     #[error("policy error: {0}")]
     Policy(String),

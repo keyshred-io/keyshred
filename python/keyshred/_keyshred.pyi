@@ -25,6 +25,16 @@ class Policy:
     def table_names(self) -> list[str]: ...
 
 class Client:
+    def __init__(
+        self,
+        key_store: str,
+        audit: str,
+        kms: str,
+        actor: str,
+        cache_ttl_seconds: float = 60.0,
+        allow_unverified_versioning: bool = False,
+    ) -> None:
+        """Open a client: key_store/audit like s3://bucket/prefix (different locations), kms like aws-kms://<arn>."""
     @staticmethod
     def local(path: str | PathLike[str], actor: str) -> Client:
         """Development client: store, audit log and an unencrypted dev master key under path."""

@@ -395,3 +395,40 @@ fn concurrent_audit_writers_keep_one_chain() {
         assert_eq!(ks.audit().verify().await.unwrap(), 30);
     });
 }
+
+#[tokio::test]
+async fn open_refuses_bad_locations_without_side_effects() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("dev.key");
+    let kms = format!("dev://{}", key.display());
+    for (keys, audit, kms) in [
+        (
+            "file:relative".to_string(),
+            "memory://a".to_string(),
+            kms.clone(),
+        ),
+        (
+            "memory://k".to_string(),
+            "ftp://nope".to_string(),
+            kms.clone(),
+        ),
+        (
+            "memory://k".to_string(),
+            "memory://a".to_string(),
+            "dev://relative.key".to_string(),
+        ),
+        (
+            "memory://same".to_string(),
+            "memory://same/".to_string(),
+            kms.clone(),
+        ),
+    ] {
+        let config = keyshred::ClientConfig::new(keys, audit, kms, "test");
+        assert!(matches!(
+            keyshred::Client::open(config).await,
+            Err(keyshred::Error::Config(_)) | Err(keyshred::Error::Store(_))
+        ));
+    }
+    assert!(!key.exists(), "a refused configuration created a KMS key");
+    assert!(!std::path::Path::new("relative.key").exists());
+}
