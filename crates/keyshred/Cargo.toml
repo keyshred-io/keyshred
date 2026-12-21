@@ -1,0 +1,15 @@
+[package]
+name = "keyshred"
+description = "KeyShred SDK: per-subject encryption and crypto-shredding for the lakehouse"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+keyshred-core.workspace = true
+# keyshred-store and keyshred-kms are added in roadmap step 2, when the SDK
+# starts using them.
