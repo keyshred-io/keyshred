@@ -1,49 +1,96 @@
 # KeyShred
 
-**Crypto-shredding for DuckDB and the lakehouse.**
+**Crypto-shredding for DuckDB and the lakehouse.** Destroy the key, not the data.
 
-KeyShred encrypts personal data with a separate key for every data subject.
-To erase someone, destroy their key: every copy of their data, in Parquet
-files, snapshots and backups, becomes unreadable at once. AI agents and
-analysts query through DuckDB and see only ciphertext unless they are allowed
-to decrypt.
+KeyShred encrypts personal data field by field, with a separate key for every
+data subject (for example, every customer). To erase someone, destroy their
+key: every copy of their protected fields, in Parquet files, lake snapshots,
+time travel, backups and exports, becomes unreadable at once. No files are
+rewritten.
 
-> **Status: early development.** The encryption format is a draft and the
-> APIs will change. Do not use it to protect production data yet.
+- **Analytics keep working.** Non-personal columns (amounts, dates, statuses,
+  surrogate ids) stay in the clear, so aggregates and joins still run, and
+  records you must retain for regulators survive erasure.
+- **Safe for AI agents.** Agents, BI tools and analysts query through DuckDB.
+  Without decryption rights they see only ciphertext. Access is enforced by who
+  can obtain keys, not by SQL permissions, so a different query, direct file
+  access or a prompt injection cannot get around it.
 
-## This repository
+> **Status: early development (v0.0.x).** The encryption format is a draft and
+> the APIs will change. Do not use it to protect production data yet.
+
+## What exists today
 
 | Path | What it is |
 |---|---|
-| [`crates/keyshred-core`](crates/keyshred-core) | The encryption format in Rust, with a C interface ([`keyshred.h`](crates/keyshred-core/include/keyshred.h)) for the C++ DuckDB extension |
-| [`crates/keyshred-cli`](crates/keyshred-cli) | The `keyshred` command-line tool |
+| [`crates/keyshred-core`](crates/keyshred-core) | The encryption format (AES-256-GCM, per-subject key, context-bound) in Rust, with a C interface ([`keyshred.h`](crates/keyshred-core/include/keyshred.h)) |
+| [`crates/keyshred-cli`](crates/keyshred-cli) | The `keyshred` command: `version`, `selftest`, `dev-key` |
 | [`docs/spec/encryption-format.md`](docs/spec/encryption-format.md) | The byte-level format: the contract between implementations |
-| [`docs/threat-model.md`](docs/threat-model.md) | What KeyShred protects against, and what it does not |
-| [`docs/architecture.md`](docs/architecture.md) | Components, flows and roles |
-| [`migrations/`](migrations) | Postgres schema for the key store and audit log |
 | [`testdata/vectors.json`](testdata/vectors.json) | Test vectors every implementation must reproduce |
+| [`docs/threat-model.md`](docs/threat-model.md), [`docs/architecture.md`](docs/architecture.md) | Architecture (target design) and threat model |
+| [`migrations/`](migrations) | Schema for the optional Postgres key-store backend |
 
-Related repositories: [keyshred-duckdb](https://github.com/keyshred-io/keyshred-duckdb)
-(the DuckDB extension) and [keyshred-quickstart](https://github.com/keyshred-io/keyshred-quickstart).
+## What is planned
+
+All in this repository, as one Rust workspace:
+
+- **Key store**: sharded key files in object storage (S3, GCS, Azure Blob,
+  MinIO) or a local folder, with Postgres and DynamoDB as optional backends.
+- **KMS**: AWS KMS, GCP KMS, Azure Key Vault, HashiCorp Vault and a
+  development key.
+- **SDK**: `Client`, YAML policies, encrypt and decrypt Arrow tables,
+  `forget()`, retention and legal hold, audit log and erasure certificates.
+- **Python package**: `pip install keyshred`, so extraction jobs can encrypt
+  data before writing Parquet to object storage.
+- **DuckDB extension** ([keyshred-duckdb](https://github.com/keyshred-io/keyshred-duckdb)),
+  linking the same Rust core, so files written from Python decrypt in DuckDB
+  and the other way round.
+
+| Package | Published to |
+|---|---|
+| `keyshred` (Python) | PyPI |
+| `keyshred`, `keyshred-core` (Rust) | crates.io |
+| `keyshred` CLI | GitHub Releases, later Homebrew |
+| `libkeyshred.a` + `keyshred.h` | GitHub Releases |
+
+None of these packages is published yet.
 
 ## Build
 
-Requires Rust 1.80 or later.
+Requires Rust 1.80 or later. No services are needed.
 
 ```bash
-cargo test
+cargo test --all
 cargo run -p keyshred-cli -- selftest
 ```
 
 `cargo build --release -p keyshred-core` produces `libkeyshred_core.a` for
 linking into C and C++ code.
 
-## Local development stack
+Optional: `docker compose -f docker-compose.dev.yml up -d` starts Postgres and
+a Vault dev server for work on the Postgres backend and Vault KMS provider.
 
-```bash
-docker compose -f docker-compose.dev.yml up -d   # Postgres and a Vault dev server
-psql postgres://keyshred:keyshred@localhost:5432/keyshred -f migrations/0001_init.sql
-```
+## Related work
+
+KeyShred did not invent crypto-shredding. It builds on prior art, including
+Conduktor Gateway (Kafka), the Axon and Akka event-sourcing libraries, Cossack
+Labs Acra, Skyflow, the DuckDB `privacy` extension and VCrypt (CWI, 2025).
+What it adds is ready-to-use per-subject erasure for DuckDB and the lakehouse.
+
+## Regulations
+
+KeyShred is designed to help with UK GDPR and the Data Protection Act 2018,
+the EU GDPR, PCI DSS (rendering stored card numbers unreadable, key
+management, retention) and retention rules such as AML and MiFID II that
+conflict with erasure. See [docs/compliance.md](docs/compliance.md) for the
+mapping and its gaps.
+
+KeyShred is a technical control, not a compliance certificate. It must never
+be used to store card security codes (CVV2/CVC2), PINs or track data, which
+PCI DSS forbids keeping after authorisation even when encrypted.
+Crypto-shredding is widely accepted as a way to erase personal data, but its
+legal standing is not settled in every jurisdiction. Take your own legal
+advice.
 
 ## Security
 
