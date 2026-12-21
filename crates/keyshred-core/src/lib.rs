@@ -7,10 +7,11 @@
 //!
 //! The byte layout is specified in `docs/spec/encryption-format.md`. Any change
 //! to the layout must bump [`FORMAT_VERSION`] and add new test vectors.
+//!
+//! This crate does no I/O and contains no `unsafe` code. The C interface lives
+//! in `keyshred-ffi`.
 
-#![forbid(unsafe_op_in_unsafe_fn)]
-
-pub mod ffi;
+#![forbid(unsafe_code)]
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};

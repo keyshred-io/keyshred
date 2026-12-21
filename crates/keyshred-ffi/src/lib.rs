@@ -1,10 +1,21 @@
-//! C interface for linking keyshred-core into the C++ DuckDB extension.
-//!
-//! The matching header is `include/keyshred.h`. Every function returns a
-//! status code (`KS_OK` = 0) and never unwinds a Rust panic across the
-//! boundary. The caller owns all buffers.
+// Copyright 2026 DataToGo Limited
+// SPDX-License-Identifier: Apache-2.0
 
-use crate::{Context, Dek, Error, KeyId, DEK_LEN, KEY_ID_LEN};
+//! C interface to KeyShred, built as `libkeyshred.a`.
+//!
+//! Used by the C++ DuckDB extension and any other C or C++ caller. The
+//! matching header is `include/keyshred.h`. Every function returns a status
+//! code (`KS_OK` = 0) and never unwinds a Rust panic across the boundary. The
+//! caller owns all buffers.
+//!
+//! Today this exposes the encryption format only. It will grow to wrap the
+//! whole SDK (key lookup, caching, KMS, forget), so that nothing is
+//! reimplemented in C++. This is the only crate in the workspace that may use
+//! `unsafe`; every block carries a `// SAFETY:` comment.
+
+#![deny(unsafe_op_in_unsafe_fn)]
+
+use sdk::format::{self as core, Context, Dek, Error, KeyId, DEK_LEN, KEY_ID_LEN};
 use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -73,7 +84,7 @@ pub extern "C" fn ks_version() -> *const c_char {
 /// Ciphertext length for a plaintext of `plaintext_len` bytes.
 #[no_mangle]
 pub extern "C" fn ks_ciphertext_len(plaintext_len: usize) -> usize {
-    crate::ciphertext_len(plaintext_len)
+    core::ciphertext_len(plaintext_len)
 }
 
 /// Encrypt one value in randomised mode.
@@ -120,7 +131,7 @@ pub unsafe extern "C" fn ks_encrypt(
             column,
             subject_id: subject,
         };
-        match crate::encrypt(&dek, &id, &ctx, pt) {
+        match core::encrypt(&dek, &id, &ctx, pt) {
             // SAFETY: forwarded from this function's contract.
             Ok(ct) => unsafe { write_out(&ct, out, out_cap, out_len) },
             Err(e) => code(&e),
@@ -167,7 +178,7 @@ pub unsafe extern "C" fn ks_decrypt(
             column,
             subject_id: subject,
         };
-        match crate::decrypt(&dek, &ctx, ct) {
+        match core::decrypt(&dek, &ctx, ct) {
             // SAFETY: forwarded from this function's contract.
             Ok(pt) => unsafe { write_out(&pt, out, out_cap, out_len) },
             Err(e) => code(&e),
@@ -193,7 +204,7 @@ pub unsafe extern "C" fn ks_key_id(
         if out.is_null() {
             return KS_ERR_INVALID_ARGUMENT;
         }
-        match crate::key_id(ct) {
+        match core::key_id(ct) {
             Ok(id) => {
                 // SAFETY: `out` has room for 16 bytes per the contract.
                 unsafe { std::ptr::copy_nonoverlapping(id.0.as_ptr(), out, KEY_ID_LEN) };
@@ -262,6 +273,35 @@ mod tests {
             KS_OK
         );
         assert_eq!(got, id);
+    }
+
+    /// The C header must declare the same constants as this crate.
+    #[test]
+    fn header_matches_rust_constants() {
+        let header = include_str!("../include/keyshred.h");
+        let expected = [
+            ("KS_DEK_LEN", DEK_LEN as i32),
+            ("KS_KEY_ID_LEN", KEY_ID_LEN as i32),
+            ("KS_OK", KS_OK),
+            ("KS_ERR_INVALID_ARGUMENT", KS_ERR_INVALID_ARGUMENT),
+            ("KS_ERR_BUFFER_TOO_SMALL", KS_ERR_BUFFER_TOO_SMALL),
+            ("KS_ERR_TOO_SHORT", KS_ERR_TOO_SHORT),
+            ("KS_ERR_UNSUPPORTED_VERSION", KS_ERR_UNSUPPORTED_VERSION),
+            ("KS_ERR_UNSUPPORTED_MODE", KS_ERR_UNSUPPORTED_MODE),
+            ("KS_ERR_AUTHENTICATION_FAILED", KS_ERR_AUTHENTICATION_FAILED),
+            ("KS_ERR_RNG", KS_ERR_RNG),
+            ("KS_ERR_INTERNAL", KS_ERR_INTERNAL),
+        ];
+        for (name, value) in expected {
+            let found = header.lines().find_map(|line| {
+                let mut parts = line.split_whitespace();
+                (parts.next() == Some("#define") && parts.next() == Some(name))
+                    .then(|| parts.next())
+                    .flatten()
+                    .and_then(|v| v.parse::<i32>().ok())
+            });
+            assert_eq!(found, Some(value), "{name} in keyshred.h");
+        }
     }
 
     #[test]

@@ -9,10 +9,6 @@ homepage.workspace = true
 authors.workspace = true
 rust-version.workspace = true
 
-[lib]
-# rlib for Rust users; staticlib for linking into the C++ DuckDB extension
-crate-type = ["rlib", "staticlib"]
-
 [dependencies]
 aes-gcm.workspace = true
 rand_core.workspace = true

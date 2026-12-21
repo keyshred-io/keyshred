@@ -14,7 +14,7 @@ use std::process::ExitCode;
 #[command(
     name = "keyshred",
     version,
-    about = "Crypto-shredding for DuckDB and the lakehouse"
+    about = "Crypto-shredding for the lakehouse"
 )]
 struct Cli {
     #[command(subcommand)]

@@ -23,3 +23,5 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --all
       - run: cargo run -p keyshred-cli -- selftest
+      - name: Link libkeyshred.a from C
+        run: scripts/ffi-smoke.sh

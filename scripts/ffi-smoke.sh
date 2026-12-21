@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Copyright 2026 DataToGo Limited
+# SPDX-License-Identifier: Apache-2.0
+#
+# Build libkeyshred.a and link a small C program against it, to check that the
+# static library and keyshred.h work from C (as the DuckDB extension uses them).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+# Ask rustc which system libraries a static library needs on this platform.
+# rustc only prints this when it compiles the crate, so clean it first.
+cargo clean --release -p keyshred-ffi --quiet
+native_libs=$(cargo rustc --release -p keyshred-ffi --quiet -- --print native-static-libs 2>&1 \
+  | sed -n 's/.*native-static-libs: //p' | tail -n 1 \
+  | tr ' ' '\n' | awk 'NF && !seen[$0]++' | tr '\n' ' ')
+if [ -z "$native_libs" ]; then
+  echo "could not determine native static libraries" >&2
+  exit 1
+fi
+
+target_dir=$(cargo metadata --format-version 1 --no-deps \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+out_dir=$(mktemp -d)
+trap 'rm -rf "$out_dir"' EXIT
+
+# shellcheck disable=SC2086  # native_libs is a list of linker flags
+${CC:-cc} -Wall -Wextra -Werror \
+  -I crates/keyshred-ffi/include \
+  crates/keyshred-ffi/tests/c/smoke.c \
+  "$target_dir/release/libkeyshred.a" $native_libs \
+  -o "$out_dir/smoke"
+"$out_dir/smoke"
