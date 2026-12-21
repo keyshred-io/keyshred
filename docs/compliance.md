@@ -50,8 +50,9 @@ PCI DSS Req. 3.3.1: sensitive authentication data (SAD), meaning **CVV2/CVC2,
 PINs and PIN blocks, and full track or chip data**, must not be kept after
 authorisation, **even if encrypted**. Crypto-shredding does not change this.
 KeyShred must never be described or configured as a way to store SAD.
-Planned: policy validation that refuses to encrypt columns declared or
-detected as SAD.
+Policy validation refuses to encrypt columns whose names look like SAD (for
+example `cvv`, `cvc2`, `pin_block`, `track2`). A false match must be listed
+explicitly as a reviewed exception. Detecting SAD by content is planned.
 
 ### 2.2 Where KeyShred maps to PCI DSS requirements
 
@@ -68,7 +69,7 @@ If an operator does store primary account numbers (PANs):
 | 3.7.5 Retire or replace weakened keys | `forget` destroys a key; KMS key versions can be destroyed | Re-keying a compromised shard needs a procedure |
 | 3.7.6 Split knowledge and dual control for manual cleartext key operations | KeyShred never exposes cleartext keys to operators; the dev key is the only exception and is development-only | |
 | 3.7.7 Prevent unauthorised key substitution | Conditional writes and one-key-per-subject; key ids bound into every ciphertext | |
-| 10.2.1.1 Log all individual access to cardholder data | Planned: every key access (who, purpose, which tables and columns) is written to the audit log, not only erasures | Must be implemented before PCI use |
+| 10.2.1.1 Log all individual access to cardholder data | Every decrypt is written to the audit log with actor, stated purpose, table, columns, row and subject counts; encrypts, erasures and legal holds are logged too | Entries record counts per batch, not which subjects were read; whether that meets 10.2.1.1 is for the QSA. Per-subject access lists are an open question |
 
 ### 2.3 Scope reduction
 

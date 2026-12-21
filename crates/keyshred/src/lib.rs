@@ -5,16 +5,43 @@
 //! lakehouse.
 //!
 //! Personal fields are encrypted with a separate key for every data subject.
-//! Destroying a subject's key (`forget`) makes every copy of their protected
-//! fields unreadable, in Parquet files, snapshots and backups, without
-//! rewriting any file.
+//! [`Client::forget`] destroys a subject's key, so every copy of their
+//! protected fields, in Parquet files, snapshots and backups, becomes
+//! unreadable without rewriting any file.
 //!
-//! Early development: the SDK (`Client`, `Policy`, Arrow encrypt and decrypt,
-//! `forget`, audit) is not written yet. Today it re-exports its building
-//! blocks: the encryption format (`keyshred::format`), the key store
-//! (`keyshred::store`) and KMS providers (`keyshred::kms`).
+//! ```no_run
+//! # async fn demo(batch: arrow_array::RecordBatch) -> Result<(), keyshred::Error> {
+//! use keyshred::{Client, Policy};
+//!
+//! let policy = Policy::from_yaml(
+//!     "version: 1\ntables:\n  customers:\n    subject: customer_id\n    encrypt: [email]\n",
+//! )?;
+//! let ks = Client::local("/tmp/keyshred-dev", "etl-job").await?; // development only
+//! let safe = ks.encrypt(&batch, &policy, "customers").await?;
+//! // ... write `safe` to Parquet ...
+//! let certificate = ks.forget(b"4711", "erasure request 2026-001").await?;
+//! let read = ks.decrypt(&safe, &policy, "customers", "support case 991").await?;
+//! // read.batch has NULL email for customer 4711; read.erased flags those rows.
+//! # Ok(()) }
+//! ```
+//!
+//! The building blocks are re-exported: the value format
+//! (`keyshred::format`), key stores (`keyshred::store`) and KMS providers
+//! (`keyshred::kms`).
 
 #![forbid(unsafe_code)]
+
+pub mod audit;
+mod certificate;
+mod client;
+mod columns;
+mod policy;
+
+pub use audit::{Action, AuditLog, AuditRecord, LegalHold};
+pub use certificate::{ErasureCertificate, ErasureOutcome};
+pub use client::{Client, Decrypted};
+pub use columns::{ENCRYPTION_V1, META_ENCRYPTION, META_ORIGINAL_TYPE};
+pub use policy::{looks_like_sad, Policy, TablePolicy};
 
 /// The KeyShred encryption format (version 1): per-value AES-256-GCM bound to
 /// table, column and subject.
@@ -25,3 +52,61 @@ pub use keyshred_store as store;
 
 /// KMS providers that wrap shard keys.
 pub use keyshred_kms as kms;
+
+/// Errors from the SDK. Messages never contain plaintext, keys or subject ids.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// The policy is invalid or does not cover the table.
+    #[error("policy error: {0}")]
+    Policy(String),
+    /// The batch does not match the policy (missing column, wrong type).
+    #[error("schema error: {0}")]
+    Schema(String),
+    /// A row has no subject id.
+    #[error("subject column '{column}' is null in row {row}")]
+    NullSubject {
+        /// The subject column.
+        column: String,
+        /// Row index in the batch.
+        row: usize,
+    },
+    /// A value failed authentication: it was moved from another table,
+    /// column or row, or altered.
+    #[error("value in column '{column}', row {row} failed authentication")]
+    Integrity {
+        /// The column.
+        column: String,
+        /// Row index in the batch.
+        row: usize,
+    },
+    /// `decrypt` needs a stated purpose for the audit log.
+    #[error("a purpose is required to decrypt")]
+    PurposeRequired,
+    /// `forget` and legal holds need a stated reason for the audit log.
+    #[error("a reason is required")]
+    ReasonRequired,
+    /// The subject is on legal hold, so its key was not destroyed.
+    #[error("the subject is on legal hold; release the hold before forgetting")]
+    OnLegalHold,
+    /// The audit log could not be read or written.
+    #[error("audit log error: {0}")]
+    Audit(String),
+    /// The key store failed.
+    #[error(transparent)]
+    Store(#[from] keyshred_store::StoreError),
+    /// The KMS failed.
+    #[error(transparent)]
+    Kms(#[from] keyshred_kms::KmsError),
+    /// Encryption failed.
+    #[error(transparent)]
+    Format(#[from] keyshred_core::Error),
+    /// Arrow rejected a batch.
+    #[error(transparent)]
+    Arrow(#[from] arrow_schema::ArrowError),
+    /// The operating system's random number generator failed.
+    #[error("the system random number generator failed")]
+    Rng,
+    /// A bug in KeyShred: an internal invariant did not hold.
+    #[error("internal error: {0}")]
+    Internal(&'static str),
+}
