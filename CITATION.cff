@@ -1,6 +1,6 @@
 cff-version: 1.2.0
 message: "If you use KeyShred in your research, please cite it as below."
-title: "KeyShred: crypto-shredding for DuckDB and the lakehouse"
+title: "KeyShred: crypto-shredding for the lakehouse"
 type: software
 authors:
   - family-names: Movchanyuk
