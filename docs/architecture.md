@@ -1,52 +1,162 @@
 # Architecture
 
-Status: **draft**.
+Status: **draft**. Most components below are planned; see
+[What exists today](#what-exists-today).
 
 ## Components
 
-| Component | Repository | Role |
+All Rust code lives in one Cargo workspace in this repository, so the format,
+key store, bindings and test vectors change together in one pull request.
+
+| Component | Location | Role |
 |---|---|---|
-| `keyshred-core` | this repo | The encryption format in Rust, with a C interface |
-| `keyshred` CLI and key service | this repo | Creates, unwraps and destroys per-subject keys; writes the audit log |
-| `keyshred` DuckDB extension | [keyshred-duckdb](https://github.com/keyshred-io/keyshred-duckdb) | Encrypts on write and decrypts on read inside DuckDB, linking `keyshred-core` |
+| `keyshred-core` | `crates/keyshred-core` | Encryption format and crypto only. No I/O. |
+| `keyshred-store` | `crates/keyshred-store` | Key-store trait and backends: local folder, object storage (S3, GCS, Azure Blob, MinIO); optional Postgres and DynamoDB behind feature flags |
+| `keyshred-kms` | `crates/keyshred-kms` | KMS trait (wrap, unwrap, destroy key version) and providers: AWS KMS, GCP KMS, Azure Key Vault, HashiCorp Vault, development key |
+| `keyshred` (SDK) | `crates/keyshred` | `Client`, `Policy`, encrypt and decrypt Arrow tables, `forget`, retention, audit |
+| `keyshred-ffi` | `crates/keyshred-ffi` | C interface over the whole SDK: `libkeyshred.a` and `keyshred.h` |
+| `keyshred` CLI | `crates/keyshred-cli` | Operator commands: init, forget, audit, selftest |
+| Python package | `python/` | PyO3 bindings over the SDK, built with maturin, published to PyPI |
+| DuckDB extension | [keyshred-duckdb](https://github.com/keyshred-io/keyshred-duckdb) | Thin C++ layer: DuckDB functions that call `libkeyshred.a` |
 | Quickstart | [keyshred-quickstart](https://github.com/keyshred-io/keyshred-quickstart) | docker-compose demo |
 
-## Envelope encryption
+The C interface wraps the SDK, not only the crypto, so key lookup, caching,
+KMS calls and forget are implemented once in Rust and never again in C++.
+Files encrypted from Python decrypt in DuckDB and the other way round.
 
-- Each data subject gets a 256-bit **DEK**.
-- The DEK is stored only **wrapped** by a **KEK** held in a KMS.
-- The KEK never leaves the KMS.
-- Rotating the KEK means re-wrapping DEKs, which are small rows. The data in the lake is never rewritten.
+## Key hierarchy
+
+```
+KMS master key                 never leaves the KMS
+  └─ shard key (one per key-store shard)
+       wrapped by the master key; one KMS call per shard read
+       └─ subject DEK (one per data subject)
+            wrapped locally by the shard key with AES-256; no KMS call
+```
+
+- Each data subject gets a 256-bit **DEK** from the OS CSPRNG.
+- One KMS call per subject would not scale (cost, latency, rate limits), and
+  one KMS key per subject would cost about $1 per subject per month on AWS.
+  The shard layer keeps KMS calls proportional to the number of shards read.
+- Forget deletes the subject's wrapped DEK. Neither the shard key nor the
+  master key needs to change.
+- Rotating the master key re-wraps shard keys only. Data in the lake is never
+  rewritten.
+
+## Key store
+
+Every backend must provide:
+
+1. **Exactly one key per subject**, even with concurrent writers on many
+   machines (atomic create-if-absent).
+2. **Durability.**
+3. **Real deletion**, with any backup retention under the operator's control.
+4. **Separation** from the data, with its own access control. It stores only
+   wrapped keys.
+
+### Default: sharded key files in object storage
+
+```
+s3://<org>-keyshred-keys/      separate bucket, versioning OFF, own IAM policy
+  v1/meta.json                 format version, shard count, KMS key reference
+  v1/shards/0000.ks … 4095.ks  wrapped DEKs; shard = hash(subject_id) mod N
+s3://<org>-keyshred-audit/     separate bucket with Object Lock (write-once)
+```
+
+- **Create**: read the shard, add the entry, write it back with a conditional
+  write (`If-Match` on the ETag, or `If-None-Match` for a new shard), and
+  retry on conflict. AWS S3, GCS, Azure Blob and MinIO all support this.
+- **Forget**: rewrite the shard without the entry, using the same conditional
+  write.
+- **Startup check**: KeyShred verifies that versioning (and, where the
+  provider exposes it, soft delete) is off on the key bucket, and refuses to
+  run otherwise.
+- **Bulk reads** touch at most N shards, which are cached, not one object per
+  subject.
+- The same shard format runs on a **local folder** (`~/.keyshred/`) for
+  laptops, the quickstart and tests, so laptop and production share one code
+  path.
+
+Trade-offs: the first read of a shard costs tens of milliseconds; heavy
+concurrent creates in one shard cause retries; reading a shard loads other
+subjects' wrapped keys into memory (still wrapped).
+
+### Optional backends
+
+**Postgres** (schema in [`migrations/`](../migrations)) and **DynamoDB**, for
+high write rates or low latency. Each uses transactions or conditional writes
+for create-if-absent and has its own concurrency and forget tests.
+
+SQLite was considered and rejected as the default: it is unsafe on network
+file systems with writers on several hosts, a single file is easily copied
+into backups, images and git, and deleted rows can survive in free pages and
+the WAL.
 
 ## Flows
 
-**Write.** Rows arrive in batches (CDC or batch load):
-1. For each subject in the batch, the extension gets or creates the subject's DEK.
-2. It encrypts the protected columns.
-3. It writes Parquet to DuckLake.
+**Write.** Typically a Python extraction job or a DuckDB `COPY`:
+1. The SDK reads the policy (which column identifies the subject, which
+   columns to encrypt).
+2. It gets or creates the DEKs for all subjects in the batch
+   (`get_or_create_many`), reading each affected shard once.
+3. It encrypts the protected columns directly on Arrow buffers. Each value is
+   bound to its table, column and subject (see the
+   [format spec](spec/encryption-format.md)).
+4. The caller writes Parquet to the lake. Plaintext never lands in storage.
 
 **Read.**
-- A session with decryption rights authenticates to the key service, gets the DEKs for the subjects in each batch, caches them briefly, and decrypts.
-- A session without rights sees ciphertext. Aggregates and joins on non-protected columns, such as `customer_id`, amounts and dates, still work.
+- A session with decryption rights obtains the DEKs for the subjects in each
+  batch, caches them for a short TTL, and decrypts.
+- A session without rights sees ciphertext or a mask. Aggregates and joins on
+  unprotected columns (surrogate ids, amounts, dates) still work.
+- A value whose DEK has been destroyed decrypts to **erased**: SQL NULL plus a
+  flag. It never raises an error that aborts the whole query.
 
-**Forget.** `forget(subject_id)` does the following:
+**Forget.** `forget(subject_id)`:
 1. Checks for a legal hold.
-2. Destroys the DEK.
-3. Writes an audit entry.
-4. Returns an erasure certificate.
+2. Destroys the DEK in the key store.
+3. Invalidates caches where invalidation is pushed.
+4. Appends an audit entry.
+5. Returns an erasure certificate (time, subject hash, destroyed key id).
 
-After that, the subject's protected fields decrypt to "erased" everywhere.
+From then on, every copy of the subject's protected fields, including old
+snapshots, time travel and backups of the lake, decrypts to erased.
+
+**Retention.** Rules such as "erase 5 years after account closure unless on
+legal hold" run as scheduled forgets.
+
+## Audit
+
+The audit log is append-only and hash-chained, written to a separate bucket
+with Object Lock (or the `audit_log` table in the Postgres backend). It holds
+no personal data: subject ids are hashed.
 
 ## Roles
+
+Authorisation lives in the key store, the KMS and IAM, not in SQL. DuckDB is
+embedded and has no server-side roles, so the same SQL returns plaintext to an
+authorised session and ciphertext to everyone else.
 
 | Role | Can |
 |---|---|
 | writer | Create keys and encrypt |
-| reader-decrypt | Fetch keys for permitted tables, columns or tenants, with a stated purpose |
-| dpo | Call `forget`, manage retention and legal holds |
-| agent (default) | Nothing: no key-service access, ciphertext only |
+| reader-decrypt | Obtain keys for permitted tables, columns or tenants, with a stated purpose |
+| dpo | Forget, manage retention and legal holds |
+| agent (default) | Nothing: no key access, ciphertext only |
 
 ## Deployment modes
 
-1. **Library mode (MVP).** The extension reads `subject_keys` in Postgres and calls the KMS directly. There is no separate service.
-2. **Service mode (later).** A standalone key service with central policy, audit and multi-tenancy.
+1. **Library mode (first).** The SDK, Python package, CLI and DuckDB extension
+   talk to the key store and KMS directly, using the caller's own cloud
+   credentials. There is no separate service.
+2. **Service mode (later).** A standalone key service with central policy,
+   audit, SSO and multi-tenancy.
+
+## What exists today
+
+- `keyshred-core`: format v1, unit and test-vector tests, and a C interface
+  (`src/ffi.rs`) that will move to `keyshred-ffi`.
+- `keyshred-cli`: `version`, `selftest`, `dev-key`.
+- `migrations/0001_init.sql`: the schema of the optional Postgres backend.
+
+Everything else on this page is planned.
