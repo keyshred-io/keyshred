@@ -6,6 +6,7 @@
 use crate::blob::{BlobStore, PutMode, PutOutcome, Version};
 use crate::{Destroyed, KeyStore, StoreError, SubjectKey};
 use async_trait::async_trait;
+use futures_util::stream::{self, StreamExt};
 use keyshred_core::secret::SecretKey;
 use keyshred_core::shard::{self, Entry, ShardError, ShardHeader, MAX_SHARD_COUNT, STORE_ID_LEN};
 use keyshred_core::{Dek, KeyId, KEY_ID_LEN};
@@ -26,6 +27,10 @@ pub const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(60);
 
 /// How often a write is retried after losing a race for the same shard.
 const MAX_ATTEMPTS: usize = 32;
+
+/// How many shards a batch call reads or writes at the same time. Bounds the
+/// parallel storage and KMS requests of one call.
+const SHARD_CONCURRENCY: usize = 32;
 
 const META_PATH: &str = "v1/meta.json";
 const META_FORMAT: &str = "keyshred-store";
@@ -296,6 +301,7 @@ impl ShardedKeyStore {
         previous: Option<&LoadedShard>,
         entries: &[Entry],
         rotate_key: bool,
+        flushed: bool,
     ) -> Result<PutOutcome, StoreError> {
         let (shard_key, wrapped, generation, mode) = match previous {
             Some(prev) if !rotate_key => (
@@ -330,7 +336,12 @@ impl ShardedKeyStore {
             ShardError::OutOfRange => StoreError::Config("value too large for a shard".into()),
             _ => StoreError::Corrupt,
         })?;
-        self.blobs.put(&shard_path(shard_id), &file, mode).await
+        let path = shard_path(shard_id);
+        if flushed {
+            self.blobs.put(&path, &file, mode).await
+        } else {
+            self.blobs.put_unflushed(&path, &file, mode).await
+        }
     }
 
     /// Group the positions of `subjects` by shard.
@@ -369,64 +380,122 @@ fn new_entry(subject: &[u8]) -> Result<Entry, StoreError> {
     })
 }
 
+impl ShardedKeyStore {
+    /// Keys for `positions` of `subjects`, all in shard `shard_id`, creating
+    /// missing ones. Returns the keys in `positions` order and whether the
+    /// shard was written (with `put_unflushed`: the caller must flush).
+    async fn get_or_create_in_shard(
+        &self,
+        shard_id: u32,
+        positions: &[usize],
+        subjects: &[&[u8]],
+    ) -> Result<(Vec<SubjectKey>, bool), StoreError> {
+        let collect = |entries: &[Entry]| -> Result<Vec<SubjectKey>, StoreError> {
+            positions
+                .iter()
+                .map(|&i| {
+                    find(entries, subjects[i])
+                        .map(to_key)
+                        .ok_or(StoreError::Corrupt)
+                })
+                .collect()
+        };
+        // Fast path: every subject already has a key in the shard.
+        let (first, from_cache) = self.load_cached(shard_id).await?;
+        if let Some(shard) = &first {
+            if positions
+                .iter()
+                .all(|&i| find(&shard.entries, subjects[i]).is_some())
+            {
+                return Ok((collect(&shard.entries)?, false));
+            }
+        }
+        // Writes start from a fresh read; reuse the first one if it was.
+        let mut fresh = if from_cache { None } else { Some(first) };
+        for _ in 0..MAX_ATTEMPTS {
+            let loaded = match fresh.take() {
+                Some(l) => l,
+                None => self.load_fresh(shard_id).await?,
+            };
+            let mut entries = loaded
+                .as_ref()
+                .map(|l| l.entries.clone())
+                .unwrap_or_default();
+            let mut added = false;
+            for &i in positions {
+                if find(&entries, subjects[i]).is_none() {
+                    entries.push(new_entry(subjects[i])?);
+                    entries.sort_by(|a, b| a.subject_id.cmp(&b.subject_id));
+                    added = true;
+                }
+            }
+            if added {
+                self.before_write().await?;
+                let outcome = self
+                    .store(shard_id, loaded.as_deref(), &entries, false, false)
+                    .await?;
+                self.invalidate(shard_id);
+                if let PutOutcome::Conflict = outcome {
+                    continue; // new keys discarded, never used
+                }
+            }
+            return Ok((collect(&entries)?, added));
+        }
+        Err(StoreError::Contention)
+    }
+
+    /// Existing keys for `positions` of `subjects`, all in shard `shard_id`.
+    async fn get_in_shard(
+        &self,
+        shard_id: u32,
+        positions: &[usize],
+        subjects: &[&[u8]],
+    ) -> Result<Vec<Option<SubjectKey>>, StoreError> {
+        let (mut shard, from_cache) = self.load_cached(shard_id).await?;
+        // The cache only answers positively: re-read if anything is missing.
+        let missing = |s: &Option<Arc<LoadedShard>>| {
+            positions.iter().any(|&i| {
+                s.as_ref()
+                    .is_none_or(|l| find(&l.entries, subjects[i]).is_none())
+            })
+        };
+        if from_cache && missing(&shard) {
+            shard = self.load_fresh(shard_id).await?;
+        }
+        Ok(positions
+            .iter()
+            .map(|&i| {
+                shard
+                    .as_ref()
+                    .and_then(|l| find(&l.entries, subjects[i]).map(to_key))
+            })
+            .collect())
+    }
+}
+
 #[async_trait]
 impl KeyStore for ShardedKeyStore {
     async fn get_or_create_many(&self, subjects: &[&[u8]]) -> Result<Vec<SubjectKey>, StoreError> {
         let mut out: Vec<Option<SubjectKey>> = vec![None; subjects.len()];
-        for (shard_id, positions) in self.by_shard(subjects)? {
-            // Fast path: every subject already has a key in the shard.
-            let (first, from_cache) = self.load_cached(shard_id).await?;
-            if let Some(shard) = &first {
-                if positions
-                    .iter()
-                    .all(|&i| find(&shard.entries, subjects[i]).is_some())
-                {
-                    for &i in &positions {
-                        out[i] = find(&shard.entries, subjects[i]).map(to_key);
-                    }
-                    continue;
-                }
+        let mut results = stream::iter(self.by_shard(subjects)?)
+            .map(|(shard_id, positions)| async move {
+                let r = self
+                    .get_or_create_in_shard(shard_id, &positions, subjects)
+                    .await;
+                (positions, r)
+            })
+            .buffer_unordered(SHARD_CONCURRENCY);
+        let mut wrote = false;
+        while let Some((positions, result)) = results.next().await {
+            let (keys, written) = result?;
+            wrote |= written;
+            for (i, key) in positions.into_iter().zip(keys) {
+                out[i] = Some(key);
             }
-            // Writes start from a fresh read; reuse the first one if it was.
-            let mut fresh = if from_cache { None } else { Some(first) };
-            let mut attempts = 0;
-            loop {
-                attempts += 1;
-                if attempts > MAX_ATTEMPTS {
-                    return Err(StoreError::Contention);
-                }
-                let loaded = match fresh.take() {
-                    Some(l) => l,
-                    None => self.load_fresh(shard_id).await?,
-                };
-                let mut entries = loaded
-                    .as_ref()
-                    .map(|l| l.entries.clone())
-                    .unwrap_or_default();
-                let mut added = false;
-                for &i in &positions {
-                    if find(&entries, subjects[i]).is_none() {
-                        entries.push(new_entry(subjects[i])?);
-                        entries.sort_by(|a, b| a.subject_id.cmp(&b.subject_id));
-                        added = true;
-                    }
-                }
-                if added {
-                    self.before_write().await?;
-                    let outcome = self
-                        .store(shard_id, loaded.as_deref(), &entries, false)
-                        .await?;
-                    self.invalidate(shard_id);
-                    if let PutOutcome::Conflict = outcome {
-                        continue; // new keys discarded, never used
-                    }
-                }
-                for &i in &positions {
-                    let e = find(&entries, subjects[i]).ok_or(StoreError::Corrupt)?;
-                    out[i] = Some(to_key(e));
-                }
-                break;
-            }
+        }
+        // New keys are returned only once they are durable.
+        if wrote {
+            self.blobs.flush().await?;
         }
         out.into_iter()
             .map(|k| k.ok_or(StoreError::Corrupt))
@@ -435,22 +504,15 @@ impl KeyStore for ShardedKeyStore {
 
     async fn get_many(&self, subjects: &[&[u8]]) -> Result<Vec<Option<SubjectKey>>, StoreError> {
         let mut out: Vec<Option<SubjectKey>> = vec![None; subjects.len()];
-        for (shard_id, positions) in self.by_shard(subjects)? {
-            let (mut shard, from_cache) = self.load_cached(shard_id).await?;
-            // The cache only answers positively: re-read if anything is missing.
-            let missing = |s: &Option<Arc<LoadedShard>>| {
-                positions.iter().any(|&i| {
-                    s.as_ref()
-                        .is_none_or(|l| find(&l.entries, subjects[i]).is_none())
-                })
-            };
-            if from_cache && missing(&shard) {
-                shard = self.load_fresh(shard_id).await?;
-            }
-            if let Some(loaded) = shard {
-                for i in positions {
-                    out[i] = find(&loaded.entries, subjects[i]).map(to_key);
-                }
+        let mut results = stream::iter(self.by_shard(subjects)?)
+            .map(|(shard_id, positions)| async move {
+                let r = self.get_in_shard(shard_id, &positions, subjects).await;
+                (positions, r)
+            })
+            .buffer_unordered(SHARD_CONCURRENCY);
+        while let Some((positions, result)) = results.next().await {
+            for (i, key) in positions.into_iter().zip(result?) {
+                out[i] = key;
             }
         }
         Ok(out)
@@ -476,7 +538,7 @@ impl KeyStore for ShardedKeyStore {
             // only in old copies sealed by a shard key that is itself only in
             // those old copies.
             let outcome = self
-                .store(shard_id, Some(&loaded), &remaining, true)
+                .store(shard_id, Some(&loaded), &remaining, true, true)
                 .await?;
             self.invalidate(shard_id);
             match outcome {

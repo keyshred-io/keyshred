@@ -1760,11 +1760,13 @@ name = "keyshred-store"
 version = "0.0.1"
 dependencies = [
  "async-trait",
+ "futures-util",
  "hex",
  "keyshred-core",
  "keyshred-kms",
  "object_store",
  "rand_core 0.6.4",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",

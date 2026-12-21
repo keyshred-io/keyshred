@@ -20,6 +20,13 @@ use std::path::{Component, Path, PathBuf};
 /// process exits, so a crash never leaves the store locked. The version of a
 /// blob is the SHA-256 of its contents.
 ///
+/// On macOS a durable write needs `F_FULLFSYNC`, which empties the whole
+/// drive cache and costs tens of milliseconds. [`put`](BlobStore::put) pays
+/// it for every write; [`put_unflushed`](BlobStore::put_unflushed) only
+/// sends the data to the drive (`fsync`) and [`flush`](BlobStore::flush)
+/// then empties the drive cache once for all of them. Elsewhere `fsync` is
+/// already a full flush and `flush` does nothing.
+///
 /// File I/O runs synchronously inside the async methods; operations are short.
 ///
 /// Deleting or overwriting a file does not guarantee that the old bytes are
@@ -50,7 +57,13 @@ impl LocalFolder {
         Ok(self.root.join(rel))
     }
 
-    fn put_sync(&self, path: &str, bytes: &[u8], mode: PutMode) -> Result<PutOutcome, StoreError> {
+    fn put_sync(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        mode: PutMode,
+        full: bool,
+    ) -> Result<PutOutcome, StoreError> {
         let target = self.resolve(path)?;
         let parent = target
             .parent()
@@ -82,9 +95,9 @@ impl LocalFolder {
         let result = (|| -> std::io::Result<()> {
             let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
             f.write_all(bytes)?;
-            f.sync_all()?;
+            sync_file(&f, full)?;
             std::fs::rename(&tmp, &target)?;
-            sync_dir(parent)
+            sync_dir(parent, full)
         })();
         if let Err(e) = result {
             let _ = std::fs::remove_file(&tmp);
@@ -113,15 +126,26 @@ fn version_of(bytes: &[u8]) -> Version {
     Version(hex::encode(Sha256::digest(bytes)))
 }
 
+/// Send a file's data to the drive. `full`: also empty the drive's cache
+/// (only differs on macOS, where `sync_all` is `F_FULLFSYNC`).
+fn sync_file(f: &std::fs::File, full: bool) -> std::io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    if !full {
+        return rustix::fs::fsync(f).map_err(std::io::Error::from);
+    }
+    let _ = full;
+    f.sync_all()
+}
+
 /// Flush a directory entry change (the rename) to disk where the OS allows it.
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
+fn sync_dir(dir: &Path, full: bool) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        std::fs::File::open(dir)?.sync_all()
+        sync_file(&std::fs::File::open(dir)?, full)
     }
     #[cfg(not(unix))]
     {
-        let _ = dir;
+        let _ = (dir, full);
         Ok(())
     }
 }
@@ -137,7 +161,28 @@ impl BlobStore for LocalFolder {
     }
 
     async fn put(&self, path: &str, bytes: &[u8], mode: PutMode) -> Result<PutOutcome, StoreError> {
-        self.put_sync(path, bytes, mode)
+        self.put_sync(path, bytes, mode, true)
+    }
+
+    async fn put_unflushed(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        mode: PutMode,
+    ) -> Result<PutOutcome, StoreError> {
+        self.put_sync(path, bytes, mode, false)
+    }
+
+    async fn flush(&self) -> Result<(), StoreError> {
+        // F_FULLFSYNC on any file empties the drive cache, which holds the
+        // data that put_unflushed sent with fsync.
+        #[cfg(target_vendor = "apple")]
+        match std::fs::File::open(&self.root) {
+            Ok(dir) => dir.sync_all()?,
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
     }
 }
 
@@ -179,6 +224,36 @@ mod tests {
         let blob = store.get("a/b.ks").await.unwrap().unwrap();
         assert_eq!(blob.bytes, b"two");
         assert_eq!(blob.version, v2);
+    }
+
+    #[tokio::test]
+    async fn unflushed_writes_keep_the_conditions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalFolder::new(dir.path().join("not-yet-created"));
+        store.flush().await.unwrap(); // nothing written yet
+        let PutOutcome::Written(v1) = store
+            .put_unflushed("s/1.ks", b"one", PutMode::Create)
+            .await
+            .unwrap()
+        else {
+            panic!("create failed");
+        };
+        assert!(matches!(
+            store
+                .put_unflushed("s/1.ks", b"x", PutMode::Create)
+                .await
+                .unwrap(),
+            PutOutcome::Conflict
+        ));
+        assert!(matches!(
+            store
+                .put_unflushed("s/1.ks", b"two", PutMode::Update(v1))
+                .await
+                .unwrap(),
+            PutOutcome::Written(_)
+        ));
+        store.flush().await.unwrap();
+        assert_eq!(store.get("s/1.ks").await.unwrap().unwrap().bytes, b"two");
     }
 
     #[tokio::test]

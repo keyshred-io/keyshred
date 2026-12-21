@@ -20,6 +20,14 @@ hex.workspace = true
 rand_core.workspace = true
 sha2.workspace = true
 object_store = { workspace = true, optional = true }
+# Bounded concurrency over shards in batch calls (no crypto; already used by
+# object_store).
+futures-util = { workspace = true }
+
+# Plain fsync on macOS, where std's sync_all/sync_data are F_FULLFSYNC (safe
+# wrapper; rustix is already in the tree via tempfile).
+[target.'cfg(target_vendor = "apple")'.dependencies]
+rustix = { workspace = true }
 
 [features]
 # Object storage backend (in-memory store for tests); cloud providers below.

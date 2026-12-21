@@ -49,8 +49,29 @@ pub trait BlobStore: Send + Sync {
     /// Read a blob, or `None` if it does not exist.
     async fn get(&self, path: &str) -> Result<Option<Blob>, StoreError>;
 
-    /// Write a blob if `mode`'s condition holds.
+    /// Write a blob if `mode`'s condition holds. A written blob is durable
+    /// when this returns.
     async fn put(&self, path: &str, bytes: &[u8], mode: PutMode) -> Result<PutOutcome, StoreError>;
+
+    /// Like [`put`](Self::put), but the write is only guaranteed to be
+    /// durable after the next [`flush`](Self::flush). Atomicity and the
+    /// condition are the same. Lets a backend make many writes durable with
+    /// one expensive flush. The default is `put`.
+    async fn put_unflushed(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        mode: PutMode,
+    ) -> Result<PutOutcome, StoreError> {
+        self.put(path, bytes, mode).await
+    }
+
+    /// Make every earlier [`put_unflushed`](Self::put_unflushed) write
+    /// durable. The default does nothing (for backends whose writes are
+    /// always durable).
+    async fn flush(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
 
     /// Fail if the storage keeps old versions of overwritten blobs, where the
     /// backend can tell. Called before the first write of key material. The
