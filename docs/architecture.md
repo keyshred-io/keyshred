@@ -162,8 +162,10 @@ authorised session and ciphertext to everyone else.
   and test-vector tests. `keyshred-ffi` builds `libkeyshred.a` and exposes the
   format to C.
 - The key hierarchy and shard format, the `KeyStore`, `BlobStore` and `Kms`
-  traits, the local-folder backend and the development KMS. The SDK
-  re-exports them.
+  traits, the local-folder backend and the development KMS.
+- The SDK: `Client` (encrypt and decrypt Arrow record batches, `forget`, legal
+  holds), YAML policies, erased semantics, erasure certificates and the
+  hash-chained audit log (local folder).
 - `keyshred-cli`: `version`, `selftest`, `dev-key`.
 - `migrations/0001_init.sql`: the schema of the optional Postgres backend.
 

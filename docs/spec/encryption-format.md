@@ -85,10 +85,49 @@ policy alias.
 5. Rebuild the AAD and decrypt. Any authentication failure is reported as a
    single error type, without detail about which part was wrong.
 
-## 6. Rules for implementers
+## 6. Columns and subject ids
+
+These rules make files written by one implementation (for example the Python
+package) decrypt in another (for example the DuckDB extension).
+
+**Subject id bytes.** The `subject_id` in the AAD is derived from the value in
+the policy's subject column:
+
+| Subject column type | Bytes |
+|---|---|
+| Text (`Utf8`, `LargeUtf8`, `Utf8View`, `VARCHAR`) | The UTF-8 bytes, unchanged (no trimming or normalisation) |
+| Binary | The raw bytes |
+| Signed or unsigned integer, any width | Decimal ASCII digits, with a leading `-` for negatives and no leading zeros or `+` (`4711`, `-3`, `0`) |
+
+A null subject id is an error: the row cannot be encrypted. Other types
+(dates, decimals, UUID) are not defined in version 1; cast them to text first.
+
+**Table and column names** are the UTF-8 bytes of the names in the policy.
+
+**Encrypted columns.** Only text and binary values are encrypted in version 1.
+Each non-null value is encrypted on its own (section 3); nulls stay null,
+which reveals which values are missing. In Arrow and Parquet an encrypted
+column is `LargeBinary` (Parquet `BYTE_ARRAY`), with field metadata:
+
+| Key | Value |
+|---|---|
+| `keyshred.encryption` | `v1` |
+| `keyshred.original_type` | `Utf8`, `LargeUtf8`, `Utf8View`, `Binary`, `LargeBinary` or `BinaryView` |
+
+A reader restores the original type from `keyshred.original_type`, or returns
+binary if the metadata was lost (for example after a tool rewrote the file).
+
+**Erased values.** When decrypting a value whose subject has no key, or whose
+key id differs from the subject's current key (the subject was forgotten and
+later received a new key), the result is null with an erased flag. If the key
+id belongs to another subject in the same batch, the value was moved between
+rows: report an authentication failure instead.
+
+## 7. Rules for implementers
 
 - Never reuse a nonce with the same DEK. Always draw nonces from a CSPRNG.
 - Zero DEKs in memory after use.
 - Never log plaintexts, DEKs or wrapped DEKs.
-- Changing anything in sections 2 to 4 requires a new version byte and new
-  test vectors. Old versions remain readable.
+- Changing anything in sections 2 to 4, or the subject id bytes in section 6,
+  requires a new version byte and new test vectors. Old versions remain
+  readable.
