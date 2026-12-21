@@ -26,11 +26,11 @@ rewritten.
 |---|---|
 | [`crates/keyshred-core`](crates/keyshred-core) | The encryption format (AES-256-GCM, per-subject key, context-bound) in Rust. No I/O. |
 | [`crates/keyshred`](crates/keyshred) | The SDK. Today it re-exports the format; `Client`, policies and `forget` come next. |
-| [`crates/keyshred-store`](crates/keyshred-store), [`crates/keyshred-kms`](crates/keyshred-kms) | Key store and KMS providers (skeletons) |
+| [`crates/keyshred-store`](crates/keyshred-store), [`crates/keyshred-kms`](crates/keyshred-kms) | Key store (local-folder backend, sharded format) and KMS (development key) |
 | [`crates/keyshred-ffi`](crates/keyshred-ffi) | C interface: `libkeyshred.a` and [`keyshred.h`](crates/keyshred-ffi/include/keyshred.h) |
 | [`crates/keyshred-cli`](crates/keyshred-cli) | The `keyshred` command: `version`, `selftest`, `dev-key` |
-| [`docs/spec/encryption-format.md`](docs/spec/encryption-format.md) | The byte-level format: the contract between implementations |
-| [`testdata/vectors.json`](testdata/vectors.json) | Test vectors every implementation must reproduce |
+| [`docs/spec/encryption-format.md`](docs/spec/encryption-format.md), [`docs/spec/key-store-format.md`](docs/spec/key-store-format.md) | Byte-level formats of encrypted values and of the key store: the contract between implementations |
+| [`testdata/`](testdata) | Test vectors every implementation must reproduce |
 | [`docs/threat-model.md`](docs/threat-model.md), [`docs/architecture.md`](docs/architecture.md) | Architecture (target design) and threat model |
 | [`migrations/`](migrations) | Schema for the optional Postgres key-store backend |
 
@@ -61,7 +61,7 @@ None of these packages is published yet.
 
 ## Build
 
-Requires Rust 1.80 or later. No services are needed.
+Requires Rust 1.89 or later. No services are needed.
 
 ```bash
 cargo test --all

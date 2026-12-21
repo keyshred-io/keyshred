@@ -1,0 +1,368 @@
+// Copyright 2026 DataToGo Limited
+// SPDX-License-Identifier: Apache-2.0
+
+//! The sharded key store: one sealed file per shard, on any [`BlobStore`].
+
+use crate::blob::{BlobStore, PutMode, PutOutcome, Version};
+use crate::{Destroyed, KeyStore, StoreError, SubjectKey};
+use async_trait::async_trait;
+use keyshred_core::secret::SecretKey;
+use keyshred_core::shard::{self, Entry, ShardError, ShardHeader, MAX_SHARD_COUNT, STORE_ID_LEN};
+use keyshred_core::{Dek, KeyId, KEY_ID_LEN};
+use keyshred_kms::Kms;
+use rand_core::{OsRng, RngCore};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Default number of shards for a new store.
+pub const DEFAULT_SHARD_COUNT: u32 = 4096;
+
+/// How often a write is retried after losing a race for the same shard.
+const MAX_ATTEMPTS: usize = 32;
+
+const META_PATH: &str = "v1/meta.json";
+const META_FORMAT: &str = "keyshred-store";
+
+#[derive(Serialize, Deserialize)]
+struct Meta {
+    format: String,
+    version: u32,
+    store_id: String,
+    shard_count: u32,
+    kms_key_ref: String,
+}
+
+/// A decrypted shard and the version it was read at.
+struct LoadedShard {
+    header: ShardHeader,
+    shard_key: SecretKey,
+    entries: Vec<Entry>,
+    version: Version,
+}
+
+/// The default [`KeyStore`]: subjects are spread over a fixed number of shard
+/// files (`v1/shards/0000.ks`, ...), each sealed by its own shard key, which
+/// the KMS wraps. Store settings live in `v1/meta.json`.
+///
+/// Writes use conditional puts and retry on conflict, so concurrent writers on
+/// many machines never create two keys for one subject. Destroying a key
+/// re-seals its shard under a fresh shard key.
+///
+/// Nothing is cached yet: every call reads the shards it needs and unwraps
+/// their shard keys (one KMS call per shard read).
+pub struct ShardedKeyStore {
+    blobs: Arc<dyn BlobStore>,
+    kms: Arc<dyn Kms>,
+    store_id: [u8; STORE_ID_LEN],
+    shard_count: u32,
+}
+
+fn shard_path(shard_id: u32) -> String {
+    format!("v1/shards/{shard_id:04}.ks")
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn corrupt(_: ShardError) -> StoreError {
+    StoreError::Corrupt
+}
+
+impl ShardedKeyStore {
+    /// Create a new, empty store with `shard_count` shards. Fails with
+    /// [`StoreError::AlreadyInitialised`] if one exists.
+    pub async fn init(
+        blobs: Arc<dyn BlobStore>,
+        kms: Arc<dyn Kms>,
+        shard_count: u32,
+    ) -> Result<Self, StoreError> {
+        if shard_count == 0 || shard_count > MAX_SHARD_COUNT {
+            return Err(StoreError::Config(format!(
+                "shard count must be between 1 and {MAX_SHARD_COUNT}"
+            )));
+        }
+        let mut store_id = [0u8; STORE_ID_LEN];
+        OsRng
+            .try_fill_bytes(&mut store_id)
+            .map_err(|_| StoreError::Rng)?;
+        let meta = Meta {
+            format: META_FORMAT.into(),
+            version: 1,
+            store_id: hex::encode(store_id),
+            shard_count,
+            kms_key_ref: kms.key_ref().into(),
+        };
+        let json =
+            serde_json::to_vec_pretty(&meta).map_err(|e| StoreError::Config(e.to_string()))?;
+        match blobs.put(META_PATH, &json, PutMode::Create).await? {
+            PutOutcome::Written(_) => Ok(ShardedKeyStore {
+                blobs,
+                kms,
+                store_id,
+                shard_count,
+            }),
+            PutOutcome::Conflict => Err(StoreError::AlreadyInitialised),
+        }
+    }
+
+    /// Open an existing store. Fails if its KMS key reference differs from
+    /// `kms`.
+    pub async fn open(blobs: Arc<dyn BlobStore>, kms: Arc<dyn Kms>) -> Result<Self, StoreError> {
+        let blob = blobs
+            .get(META_PATH)
+            .await?
+            .ok_or(StoreError::NotInitialised)?;
+        let meta: Meta = serde_json::from_slice(&blob.bytes).map_err(|_| StoreError::Corrupt)?;
+        if meta.format != META_FORMAT || meta.version != 1 {
+            return Err(StoreError::Config(
+                "unsupported key store format version".into(),
+            ));
+        }
+        let store_id: [u8; STORE_ID_LEN] = hex::decode(&meta.store_id)
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .ok_or(StoreError::Corrupt)?;
+        if meta.shard_count == 0 || meta.shard_count > MAX_SHARD_COUNT {
+            return Err(StoreError::Corrupt);
+        }
+        if meta.kms_key_ref != kms.key_ref() {
+            return Err(StoreError::Config(
+                "this key store was created with a different KMS key".into(),
+            ));
+        }
+        Ok(ShardedKeyStore {
+            blobs,
+            kms,
+            store_id,
+            shard_count: meta.shard_count,
+        })
+    }
+
+    /// Open the store, or create it with `shard_count` shards if none exists.
+    pub async fn open_or_init(
+        blobs: Arc<dyn BlobStore>,
+        kms: Arc<dyn Kms>,
+        shard_count: u32,
+    ) -> Result<Self, StoreError> {
+        match Self::open(blobs.clone(), kms.clone()).await {
+            Err(StoreError::NotInitialised) => {
+                match Self::init(blobs.clone(), kms.clone(), shard_count).await {
+                    Err(StoreError::AlreadyInitialised) => Self::open(blobs, kms).await,
+                    other => other,
+                }
+            }
+            other => other,
+        }
+    }
+
+    /// Number of shards in this store.
+    pub fn shard_count(&self) -> u32 {
+        self.shard_count
+    }
+
+    fn index(&self, subject: &[u8]) -> Result<u32, StoreError> {
+        shard::shard_index(subject, self.shard_count).map_err(corrupt)
+    }
+
+    fn context(&self, shard_id: u32) -> Vec<u8> {
+        shard::shard_key_context(&self.store_id, self.shard_count, shard_id)
+    }
+
+    async fn load(&self, shard_id: u32) -> Result<Option<LoadedShard>, StoreError> {
+        let Some(blob) = self.blobs.get(&shard_path(shard_id)).await? else {
+            return Ok(None);
+        };
+        let (header, header_len) = shard::decode_header(&blob.bytes).map_err(corrupt)?;
+        if header.store_id != self.store_id
+            || header.shard_count != self.shard_count
+            || header.shard_id != shard_id
+        {
+            return Err(StoreError::Corrupt);
+        }
+        let shard_key = self
+            .kms
+            .unwrap(&header.wrapped_shard_key, &self.context(shard_id))
+            .await?;
+        let entries = shard::decode_body(&blob.bytes, header_len, &shard_key).map_err(corrupt)?;
+        Ok(Some(LoadedShard {
+            header,
+            shard_key,
+            entries,
+            version: blob.version,
+        }))
+    }
+
+    /// Write `entries` as shard `shard_id`. `previous` is the shard as read
+    /// (None for a new shard). A new shard key is generated for a new shard
+    /// and whenever `rotate_key` is set.
+    async fn store(
+        &self,
+        shard_id: u32,
+        previous: Option<&LoadedShard>,
+        entries: &[Entry],
+        rotate_key: bool,
+    ) -> Result<PutOutcome, StoreError> {
+        let (shard_key, wrapped, generation, mode) = match previous {
+            Some(prev) if !rotate_key => (
+                prev.shard_key.clone(),
+                prev.header.wrapped_shard_key.clone(),
+                prev.header.generation + 1,
+                PutMode::Update(prev.version.clone()),
+            ),
+            _ => {
+                let key = SecretKey::generate().map_err(|_| StoreError::Rng)?;
+                let wrapped = self.kms.wrap(&key, &self.context(shard_id)).await?;
+                let (generation, mode) = match previous {
+                    Some(prev) => (
+                        prev.header.generation + 1,
+                        PutMode::Update(prev.version.clone()),
+                    ),
+                    None => (1, PutMode::Create),
+                };
+                (key, wrapped, generation, mode)
+            }
+        };
+        let header = ShardHeader {
+            store_id: self.store_id,
+            shard_count: self.shard_count,
+            shard_id,
+            generation,
+            kms_key_ref: self.kms.key_ref().into(),
+            wrapped_shard_key: wrapped,
+        };
+        let file = shard::encode(&header, &shard_key, entries).map_err(|e| match e {
+            ShardError::Rng => StoreError::Rng,
+            ShardError::OutOfRange => StoreError::Config("value too large for a shard".into()),
+            _ => StoreError::Corrupt,
+        })?;
+        self.blobs.put(&shard_path(shard_id), &file, mode).await
+    }
+
+    /// Group the positions of `subjects` by shard.
+    fn by_shard(&self, subjects: &[&[u8]]) -> Result<BTreeMap<u32, Vec<usize>>, StoreError> {
+        let mut groups: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        for (i, s) in subjects.iter().enumerate() {
+            groups.entry(self.index(s)?).or_default().push(i);
+        }
+        Ok(groups)
+    }
+}
+
+fn find<'a>(entries: &'a [Entry], subject: &[u8]) -> Option<&'a Entry> {
+    entries
+        .binary_search_by(|e| e.subject_id.as_slice().cmp(subject))
+        .ok()
+        .map(|i| &entries[i])
+}
+
+fn to_key(e: &Entry) -> SubjectKey {
+    SubjectKey {
+        subject_id: e.subject_id.clone(),
+        key_id: e.key_id,
+        dek: e.dek.clone(),
+    }
+}
+
+fn new_entry(subject: &[u8]) -> Result<Entry, StoreError> {
+    let mut id = [0u8; KEY_ID_LEN];
+    OsRng.try_fill_bytes(&mut id).map_err(|_| StoreError::Rng)?;
+    Ok(Entry {
+        subject_id: subject.to_vec(),
+        key_id: KeyId(id),
+        dek: Dek::generate().map_err(|_| StoreError::Rng)?,
+        created_at: now(),
+    })
+}
+
+#[async_trait]
+impl KeyStore for ShardedKeyStore {
+    async fn get_or_create_many(&self, subjects: &[&[u8]]) -> Result<Vec<SubjectKey>, StoreError> {
+        let mut out: Vec<Option<SubjectKey>> = vec![None; subjects.len()];
+        for (shard_id, positions) in self.by_shard(subjects)? {
+            let mut attempts = 0;
+            loop {
+                attempts += 1;
+                if attempts > MAX_ATTEMPTS {
+                    return Err(StoreError::Contention);
+                }
+                let loaded = self.load(shard_id).await?;
+                let mut entries = loaded
+                    .as_ref()
+                    .map(|l| l.entries.clone())
+                    .unwrap_or_default();
+                let mut added = false;
+                for &i in &positions {
+                    if find(&entries, subjects[i]).is_none() {
+                        entries.push(new_entry(subjects[i])?);
+                        entries.sort_by(|a, b| a.subject_id.cmp(&b.subject_id));
+                        added = true;
+                    }
+                }
+                if added {
+                    match self
+                        .store(shard_id, loaded.as_ref(), &entries, false)
+                        .await?
+                    {
+                        PutOutcome::Written(_) => {}
+                        PutOutcome::Conflict => continue, // new keys discarded, never used
+                    }
+                }
+                for &i in &positions {
+                    let e = find(&entries, subjects[i]).ok_or(StoreError::Corrupt)?;
+                    out[i] = Some(to_key(e));
+                }
+                break;
+            }
+        }
+        out.into_iter()
+            .map(|k| k.ok_or(StoreError::Corrupt))
+            .collect()
+    }
+
+    async fn get_many(&self, subjects: &[&[u8]]) -> Result<Vec<Option<SubjectKey>>, StoreError> {
+        let mut out: Vec<Option<SubjectKey>> = vec![None; subjects.len()];
+        for (shard_id, positions) in self.by_shard(subjects)? {
+            if let Some(loaded) = self.load(shard_id).await? {
+                for i in positions {
+                    out[i] = find(&loaded.entries, subjects[i]).map(to_key);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    async fn destroy(&self, subject: &[u8]) -> Result<Destroyed, StoreError> {
+        let shard_id = self.index(subject)?;
+        for _ in 0..MAX_ATTEMPTS {
+            let Some(loaded) = self.load(shard_id).await? else {
+                return Ok(Destroyed::NotFound);
+            };
+            let Some(gone) = find(&loaded.entries, subject).map(|e| e.key_id) else {
+                return Ok(Destroyed::NotFound);
+            };
+            let remaining: Vec<Entry> = loaded
+                .entries
+                .iter()
+                .filter(|e| e.subject_id != subject)
+                .cloned()
+                .collect();
+            // Re-seal under a fresh shard key, so the destroyed DEK survives
+            // only in old copies sealed by a shard key that is itself only in
+            // those old copies.
+            match self
+                .store(shard_id, Some(&loaded), &remaining, true)
+                .await?
+            {
+                PutOutcome::Written(_) => return Ok(Destroyed::Destroyed { key_id: gone }),
+                PutOutcome::Conflict => continue,
+            }
+        }
+        Err(StoreError::Contention)
+    }
+}
