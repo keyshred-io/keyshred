@@ -1,6 +1,6 @@
 # KeyShred
 
-**Crypto-shredding for DuckDB and the lakehouse.** Destroy the key, not the data.
+**Crypto-shredding for the lakehouse.** Destroy the key, not the data.
 
 KeyShred encrypts personal data field by field, with a separate key for every
 data subject (for example, every customer). To erase someone, destroy their
@@ -11,7 +11,8 @@ rewritten.
 - **Analytics keep working.** Non-personal columns (amounts, dates, statuses,
   surrogate ids) stay in the clear, so aggregates and joins still run, and
   records you must retain for regulators survive erasure.
-- **Safe for AI agents.** Agents, BI tools and analysts query through DuckDB.
+- **Safe for AI agents.** Agents, BI tools and analysts query the lake with the engine of your choice
+  (DuckDB first).
   Without decryption rights they see only ciphertext. Access is enforced by who
   can obtain keys, not by SQL permissions, so a different query, direct file
   access or a prompt injection cannot get around it.
@@ -23,7 +24,10 @@ rewritten.
 
 | Path | What it is |
 |---|---|
-| [`crates/keyshred-core`](crates/keyshred-core) | The encryption format (AES-256-GCM, per-subject key, context-bound) in Rust, with a C interface ([`keyshred.h`](crates/keyshred-core/include/keyshred.h)) |
+| [`crates/keyshred-core`](crates/keyshred-core) | The encryption format (AES-256-GCM, per-subject key, context-bound) in Rust. No I/O. |
+| [`crates/keyshred`](crates/keyshred) | The SDK. Today it re-exports the format; `Client`, policies and `forget` come next. |
+| [`crates/keyshred-store`](crates/keyshred-store), [`crates/keyshred-kms`](crates/keyshred-kms) | Key store and KMS providers (skeletons) |
+| [`crates/keyshred-ffi`](crates/keyshred-ffi) | C interface: `libkeyshred.a` and [`keyshred.h`](crates/keyshred-ffi/include/keyshred.h) |
 | [`crates/keyshred-cli`](crates/keyshred-cli) | The `keyshred` command: `version`, `selftest`, `dev-key` |
 | [`docs/spec/encryption-format.md`](docs/spec/encryption-format.md) | The byte-level format: the contract between implementations |
 | [`testdata/vectors.json`](testdata/vectors.json) | Test vectors every implementation must reproduce |
@@ -64,8 +68,9 @@ cargo test --all
 cargo run -p keyshred-cli -- selftest
 ```
 
-`cargo build --release -p keyshred-core` produces `libkeyshred_core.a` for
-linking into C and C++ code.
+`cargo build --release -p keyshred-ffi` produces `libkeyshred.a` for linking
+into C and C++ code. `scripts/ffi-smoke.sh` builds it and links a small C test
+program against it.
 
 Optional: `docker compose -f docker-compose.dev.yml up -d` starts Postgres and
 a Vault dev server for work on the Postgres backend and Vault KMS provider.
@@ -75,7 +80,7 @@ a Vault dev server for work on the Postgres backend and Vault KMS provider.
 KeyShred did not invent crypto-shredding. It builds on prior art, including
 Conduktor Gateway (Kafka), the Axon and Akka event-sourcing libraries, Cossack
 Labs Acra, Skyflow, the DuckDB `privacy` extension and VCrypt (CWI, 2025).
-What it adds is ready-to-use per-subject erasure for DuckDB and the lakehouse.
+What it adds is ready-to-use per-subject erasure for the lakehouse, whichever engine queries it.
 
 ## Regulations
 
