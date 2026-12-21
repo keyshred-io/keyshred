@@ -46,6 +46,36 @@ async fn create_get_and_persist() {
     assert!(got[1].is_none());
 }
 
+/// A batch spread over many shards (written concurrently, flushed once)
+/// returns one key per subject, and every key is in the store afterwards.
+#[tokio::test]
+async fn large_batch_across_many_shards() {
+    let dir = tempfile::tempdir().unwrap();
+    let ks = store(dir.path(), 4096).await;
+    let ids: Vec<Vec<u8>> = (0..3000).map(|i| format!("{i}").into_bytes()).collect();
+    let mut subjects: Vec<&[u8]> = ids.iter().map(Vec::as_slice).collect();
+    subjects.push(b"7"); // a repeat within the batch
+    let started = std::time::Instant::now();
+    let created = ks.get_or_create_many(&subjects).await.unwrap();
+    eprintln!("created 3000 keys in {:?}", started.elapsed());
+    assert_eq!(created.len(), subjects.len());
+    for (k, s) in created.iter().zip(&subjects) {
+        assert_eq!(k.subject_id, *s);
+    }
+    assert_eq!(created[7].key_id, created[3000].key_id);
+
+    // Creating again returns the same keys; a fresh instance reads them all.
+    let again = ks.get_or_create_many(&subjects).await.unwrap();
+    let other = store(dir.path(), 4096).await;
+    let read = other.get_many(&subjects).await.unwrap();
+    for ((a, b), c) in created.iter().zip(&again).zip(&read) {
+        let c = c.as_ref().expect("key persisted");
+        assert_eq!(a.key_id, b.key_id);
+        assert_eq!(a.key_id, c.key_id);
+        assert_eq!(a.dek.as_bytes(), c.dek.as_bytes());
+    }
+}
+
 /// Many writers, each with its own store instance and OS thread (as separate
 /// processes would be), create keys for the same subjects at once. Every
 /// writer must get the same key for each subject.
