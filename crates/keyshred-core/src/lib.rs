@@ -8,10 +8,17 @@
 //! The byte layout is specified in `docs/spec/encryption-format.md`. Any change
 //! to the layout must bump [`FORMAT_VERSION`] and add new test vectors.
 //!
+//! The key hierarchy above the DEK lives here too: [`secret`] (shard keys and
+//! sealing) and [`shard`] (the key-store shard format, specified in
+//! `docs/spec/key-store-format.md`).
+//!
 //! This crate does no I/O and contains no `unsafe` code. The C interface lives
 //! in `keyshred-ffi`.
 
 #![forbid(unsafe_code)]
+
+pub mod secret;
+pub mod shard;
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};

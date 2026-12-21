@@ -9,13 +9,15 @@ future port. An implementation is correct only if it reproduces every entry in
 
 | Key | Size | Where it lives |
 |---|---|---|
-| **DEK** (data encryption key) | 256 bits | One per data subject. Stored only wrapped by the KEK, in `subject_keys.wrapped_dek`. |
-| **KEK** (key encryption key) | Provider-defined | Never leaves the KMS (AWS KMS, GCP KMS, Azure Key Vault, HashiCorp Vault). |
+| **DEK** (data encryption key) | 256 bits | One per data subject. Stored only encrypted, in the key store (see [key-store-format.md](key-store-format.md)). |
+| **Master key** | Provider-defined | Never leaves the KMS (AWS KMS, GCP KMS, Azure Key Vault, HashiCorp Vault). Protects the key store's shard keys. |
 | **Key id** | 128 bits | Random, unique per DEK. Stored in every ciphertext so the right DEK can be found. |
 
 DEKs are generated from the operating system's cryptographically secure random
 number generator. Destroying a subject's DEK (and every copy of its wrapped
-form) is what erases the subject's data.
+form) is what erases the subject's data. How DEKs are stored is specified in
+[key-store-format.md](key-store-format.md); this document covers only the
+encrypted values.
 
 ## 2. Cipher
 

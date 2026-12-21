@@ -11,5 +11,5 @@ rust-version.workspace = true
 
 [dependencies]
 keyshred-core.workspace = true
-# keyshred-store and keyshred-kms are added in roadmap step 2, when the SDK
-# starts using them.
+keyshred-store.workspace = true
+keyshred-kms.workspace = true

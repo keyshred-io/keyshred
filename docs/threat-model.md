@@ -70,11 +70,16 @@ implemented yet.
    configurable TTL. Erasure takes effect everywhere within that TTL, or
    immediately where invalidation is pushed. Cached keys are zeroized on
    eviction.
-3. **Shard reads expose wrapped neighbours.** Reading a shard loads other
-   subjects' wrapped DEKs into memory. They are still wrapped, but a process
-   that also holds the unwrapped shard key could unwrap them. Shard keys are
-   zeroized after use and never logged.
-4. **Legal position.** Regulators generally accept that encrypted data whose
+3. **Shard reads expose neighbours.** Reading a shard decrypts the DEKs of
+   every subject in it into the reading process's memory. Shard keys, DEKs
+   and decrypted shard bodies are zeroized after use and never logged.
+4. **Destroy rotates the shard key.** After a destroy, the current store holds
+   no copy of the destroyed DEK, even for someone who can call the KMS. Old
+   copies of the shard (backups, replicas, soft delete) stay recoverable by
+   whoever can still unwrap their shard key, until they expire or the KMS
+   master-key version that wrapped it is destroyed (see
+   [spec/key-store-format.md](spec/key-store-format.md), section 5.1).
+5. **Legal position.** Regulators generally accept that encrypted data whose
    key has been destroyed is put beyond use, but this is not settled
    everywhere. While a DEK exists, the data is pseudonymised, and therefore
    still personal data under GDPR.

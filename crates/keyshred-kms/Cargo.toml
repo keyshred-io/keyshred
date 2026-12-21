@@ -10,3 +10,14 @@ authors.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+keyshred-core.workspace = true
+async-trait.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hex.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
+tempfile.workspace = true

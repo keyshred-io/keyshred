@@ -1,0 +1,85 @@
+{
+  "format": "keyshred key-store shard",
+  "note": "Fixed keys and nonces for testing only. Never reuse a nonce in production.",
+  "shard_index": [
+    {
+      "shard_count": 4096,
+      "shard_index": 3095,
+      "subject_id": "4711"
+    },
+    {
+      "shard_count": 4096,
+      "shard_index": 1770,
+      "subject_id": ""
+    },
+    {
+      "shard_count": 16,
+      "shard_index": 9,
+      "subject_id": "ada@example.com"
+    },
+    {
+      "shard_count": 4096,
+      "shard_index": 3648,
+      "subject_id": "Zoë"
+    },
+    {
+      "shard_count": 1,
+      "shard_index": 0,
+      "subject_id": "customer-42"
+    },
+    {
+      "shard_count": 1048576,
+      "shard_index": 1017586,
+      "subject_id": "customer-42"
+    }
+  ],
+  "shard_key_context": {
+    "context": "6b657973687265642f73686172642d6b65792f76315a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a0000100000000007",
+    "shard_count": 4096,
+    "shard_id": 7,
+    "store_id": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+  },
+  "shards": [
+    {
+      "description": "empty shard",
+      "entries": [],
+      "file": "4b535348015a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a0000100000000007000000000000000100036465760041eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee4141414141414141414141413eca77b966e424ca711d5ce6087475e6a9b79bd0",
+      "generation": 1,
+      "kms_key_ref": "dev",
+      "nonce": "414141414141414141414141",
+      "shard_count": 4096,
+      "shard_id": 7,
+      "shard_key": "3131313131313131313131313131313131313131313131313131313131313131",
+      "store_id": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "wrapped_shard_key": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    },
+    {
+      "description": "two entries given out of order",
+      "entries": [
+        {
+          "created_at": 1766275201,
+          "dek": "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2",
+          "key_id": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+          "subject_id": "bob"
+        },
+        {
+          "created_at": 1766275200,
+          "dek": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
+          "key_id": "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
+          "subject_id": "ada"
+        }
+      ],
+      "file": "4b535348015a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a0000100000000007000000000000000300036465760041eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee4242424242424242424242429070ed7378153790f8c5d72f3ff49c9ec1bee97f518a8acd24da370a1bc245a4aa50048d4eac9a2eb012096bbca6fa3d10659defd7cbe8eb1321ac6f914b812ae2458a6495253c1ee7d3bb2e8413182c3e643f0ae35d4b042212e778222322d2d2f53ae9ad76c1f62045787d5ad45a0d84101b466fb5c6d2c88e2185074ffc2631d58c5170e6f5b020d999630f3788262a22",
+      "generation": 3,
+      "kms_key_ref": "dev",
+      "nonce": "424242424242424242424242",
+      "shard_count": 4096,
+      "shard_id": 7,
+      "shard_key": "3232323232323232323232323232323232323232323232323232323232323232",
+      "store_id": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "wrapped_shard_key": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    }
+  ],
+  "spec": "docs/spec/key-store-format.md",
+  "version": 1
+}
