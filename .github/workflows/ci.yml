@@ -3,7 +3,11 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
+  schedule:
+    - cron: "17 4 * * 1" # Mondays 04:17 UTC, including macOS
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -18,7 +22,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # Hosted macOS runners are scarce (jobs were dropped unacquired), so
+        # macOS runs only on pull requests, release tags, manual runs and the
+        # weekly schedule. Pushes to main test on Linux.
+        os: >-
+          ${{ fromJSON((github.event_name != 'push' || startsWith(github.ref, 'refs/tags/'))
+          && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
