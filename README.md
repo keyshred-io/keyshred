@@ -26,7 +26,7 @@ rewritten.
 |---|---|
 | [`crates/keyshred-core`](crates/keyshred-core) | The encryption format (AES-256-GCM, per-subject key, context-bound) in Rust. No I/O. |
 | [`crates/keyshred`](crates/keyshred) | The SDK: YAML policies, encrypt and decrypt Arrow record batches, `forget` with legal holds and erasure certificates, hash-chained audit log |
-| [`crates/keyshred-store`](crates/keyshred-store), [`crates/keyshred-kms`](crates/keyshred-kms) | Key store (local-folder backend, sharded format) and KMS (development key) |
+| [`crates/keyshred-store`](crates/keyshred-store), [`crates/keyshred-kms`](crates/keyshred-kms) | Key store (sharded format on a local folder or object storage: S3 and S3-compatible, GCS, Azure Blob) and KMS (AWS KMS, development key) |
 | [`python/`](python) | The Python package (`keyshred`, not yet on PyPI): encrypt and decrypt pyarrow, Polars or DuckDB data, `forget`, legal holds |
 | [`crates/keyshred-ffi`](crates/keyshred-ffi) | C interface: `libkeyshred.a` and [`keyshred.h`](crates/keyshred-ffi/include/keyshred.h) |
 | [`crates/keyshred-cli`](crates/keyshred-cli) | The `keyshred` command: `version`, `selftest`, `dev-key` |
@@ -39,12 +39,9 @@ rewritten.
 
 All in this repository, as one Rust workspace:
 
-- **Key store**: sharded key files in object storage (S3, GCS, Azure Blob,
-  MinIO) or a local folder, with Postgres and DynamoDB as optional backends.
-- **KMS**: AWS KMS, GCP KMS, Azure Key Vault, HashiCorp Vault and a
-  development key.
-- **SDK additions**: scheduled retention rules, key caching, more column
-  types.
+- **Key store**: Postgres and DynamoDB as optional backends.
+- **KMS**: GCP KMS, Azure Key Vault and HashiCorp Vault.
+- **SDK additions**: scheduled retention rules, more column types.
 - **Python package on PyPI**: `pip install keyshred`, once the first release
   is published.
 - **DuckDB extension** ([keyshred-duckdb](https://github.com/keyshred-io/keyshred-duckdb)),
@@ -62,11 +59,20 @@ None of these packages is published yet.
 
 ## Build
 
-Requires Rust 1.89 or later. No services are needed.
+Requires Rust 1.95 or later. No services are needed.
 
 ```bash
 cargo test --all
 cargo run -p keyshred-cli -- selftest
+```
+
+The object-storage and AWS KMS code is behind the `aws`, `gcp` and `azure`
+Cargo features (`cargo test --all --all-features`). Its live tests run against
+local emulators (RustFS and local-kms) with Docker:
+
+```bash
+scripts/test-object-storage.sh        # start emulators, run the live tests
+scripts/test-object-storage.sh down   # remove them
 ```
 
 `cargo build --release -p keyshred-ffi` produces `libkeyshred.a` for linking

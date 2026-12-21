@@ -51,4 +51,11 @@ pub trait BlobStore: Send + Sync {
 
     /// Write a blob if `mode`'s condition holds.
     async fn put(&self, path: &str, bytes: &[u8], mode: PutMode) -> Result<PutOutcome, StoreError>;
+
+    /// Fail if the storage keeps old versions of overwritten blobs, where the
+    /// backend can tell. Called before the first write of key material. The
+    /// default (for local folders) does nothing.
+    async fn ensure_no_versioning(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
 }

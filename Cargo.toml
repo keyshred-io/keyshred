@@ -17,7 +17,7 @@ license = "Apache-2.0"
 repository = "https://github.com/keyshred-io/keyshred"
 homepage = "https://keyshred.io"
 authors = ["DataToGo Limited <hello@keyshred.io>"]
-rust-version = "1.89"
+rust-version = "1.95"
 
 [workspace.dependencies]
 # Internal crates. `version` is required for publishing to crates.io.
@@ -45,6 +45,12 @@ serde-saphyr = "3"
 # interface (pyarrow, Polars, DuckDB) without unsafe code of our own.
 pyo3 = { version = "0.30", features = ["abi3-py311"] }
 pyo3-arrow = "0.21"
+# Object storage (S3, GCS, Azure Blob, S3-compatible) with conditional
+# writes; cloud backends behind features. Apache Arrow project.
+object_store = { version = "0.14", default-features = false }
+# AWS KMS provider (feature `aws` in keyshred-kms). Official AWS SDK.
+aws-config = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio", "credentials-process", "sso"] }
+aws-sdk-kms = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 tempfile = "3"
 rand_core = { version = "0.6", features = ["getrandom"] }

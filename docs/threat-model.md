@@ -23,7 +23,7 @@ implemented yet.
 | An encrypted value is copied to another row, column or table | Decryption fails: each value is bound to its table, column and subject (see the [format spec](spec/encryption-format.md), section 4). |
 | Concurrent writers create two keys for one subject, and data under one of them is later lost | Create-if-absent uses conditional writes (object storage) or transactions (Postgres, DynamoDB). Every backend has a concurrency test. |
 | Someone with read access to the key bucket copies it | They get wrapped keys only. Unwrapping needs the KMS master key, which also requires KMS permissions. |
-| A forgotten key survives in an old object version | KeyShred refuses to run if versioning (or, where visible, soft delete) is on for the key bucket. |
+| A forgotten key survives in an old object version | KeyShred refuses to run if it detects versioning on the key bucket (S3, S3-compatible, Azure Blob). On GCS it cannot detect it and runs only after the operator confirms versioning and soft delete are off. |
 | Silent changes to the erasure history | The audit log is append-only, hash-chained and written to a write-once (Object Lock) bucket, so edits and deletions are detectable or prevented. |
 
 ## What KeyShred does not protect against
@@ -52,7 +52,10 @@ implemented yet.
 
 1. **No surviving copies of the wrapped DEK.** Erasure is complete only when
    the destroyed DEK no longer exists anywhere it could be unwrapped from:
-   - Key-bucket versioning and soft delete must be off (checked at startup).
+   - Key-bucket versioning and soft delete must be off. Versioning is
+     checked before the first write on S3, S3-compatible stores and Azure
+     Blob; on GCS, and for soft delete everywhere, the operator must confirm
+     it.
    - Provider-side retention outside KeyShred's view (for example,
      bucket replication, AWS Backup, or GCS or Azure soft delete where the API
      does not report it) must be off or have a short, documented window.
@@ -66,9 +69,11 @@ implemented yet.
    Erasure is complete once the longest of these windows has passed. That
    window is the "erasure is complete after N days" promise, and it must be
    documented for each deployment.
-2. **Key caches.** Sessions cache DEKs for a short, documented and
-   configurable TTL. Erasure takes effect everywhere within that TTL, or
-   immediately where invalidation is pushed. Cached keys are zeroized on
+2. **Key caches.** Each client caches the shards it has read for a
+   configurable TTL (default 60 seconds; 0 turns the cache off). A `forget`
+   invalidates the cache of the client that ran it at once; other running
+   clients may keep serving the destroyed key until their cached copy
+   expires. Erasure therefore takes effect everywhere within the TTL. Cached keys are zeroized on
    eviction.
 3. **Shard reads expose neighbours.** Reading a shard decrypts the DEKs of
    every subject in it into the reading process's memory. Shard keys, DEKs
