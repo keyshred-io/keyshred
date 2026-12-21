@@ -33,13 +33,16 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
         # Oldest supported and newest: the abi3 wheel must work on both.
         python: ["3.11", "3.14"]
-        # Both versions are covered on Linux. macOS runners are scarce, so
-        # macOS tests the newest only (one abi3 wheel serves every version).
-        exclude:
-          - { os: macos-latest, python: "3.11" }
+        # Hosted macOS runners are scarce (jobs were dropped unacquired), so
+        # macOS runs only on pull requests, release tags, manual runs and the
+        # weekly schedule, with the newest Python (one abi3 wheel serves every
+        # version). Pushes to main still test Rust on macOS in the CI workflow.
+        include: >-
+          ${{ fromJSON((github.event_name != 'push' || startsWith(github.ref, 'refs/tags/'))
+          && '[{"os": "macos-latest", "python": "3.14"}]' || '[]') }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
