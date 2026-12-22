@@ -526,3 +526,52 @@ async fn self_description_is_checked() {
     assert_eq!(read.batch, clear);
     assert_eq!(ks.audit().entries().await.unwrap().len(), entries);
 }
+
+fn local_config(dir: &Path) -> keyshred::ClientConfig {
+    keyshred::ClientConfig::new(
+        format!("file://{}", dir.join("store").display()),
+        format!("file://{}", dir.join("audit").display()),
+        format!("dev://{}", dir.join("dev-master.key").display()),
+        "test-suite",
+    )
+}
+
+#[tokio::test]
+async fn init_reports_and_open_existing_never_creates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("ks");
+
+    // Nothing there: open_existing fails and creates nothing, not even a key.
+    assert!(Client::open_existing(local_config(&dir)).await.is_err());
+    assert!(!dir.exists());
+    assert!(matches!(
+        keyshred::verify_audit(&local_config(&dir).audit).await,
+        Err(Error::Audit(_))
+    ));
+
+    let mut config = local_config(&dir);
+    config.shard_count = 8;
+    let (_, report) = Client::init(config).await.unwrap();
+    assert!(report.key_store_created && report.audit_created);
+    assert_eq!(report.shard_count, 8);
+    let (_, again) = Client::init(local_config(&dir)).await.unwrap();
+    assert!(!again.key_store_created && !again.audit_created);
+    assert_eq!(again.shard_count, 8, "shard count is fixed at creation");
+
+    let ks = Client::open_existing(local_config(&dir)).await.unwrap();
+    ks.encrypt(&batch(), &policy(), "customers").await.unwrap();
+    ks.forget(b"4711", "erasure request").await.unwrap();
+    let summary = keyshred::verify_audit(&local_config(&dir).audit)
+        .await
+        .unwrap();
+    assert_eq!(summary.entries, 2);
+    let last = ks.audit().entries().await.unwrap().pop().unwrap();
+    assert_eq!(summary.head_hash.as_deref(), Some(last.hash.as_str()));
+
+    // A key store whose audit log is missing is not silently completed.
+    std::fs::remove_dir_all(dir.join("audit")).unwrap();
+    assert!(matches!(
+        Client::open_existing(local_config(&dir)).await,
+        Err(Error::Audit(_))
+    ));
+}

@@ -47,7 +47,7 @@ fn set_error(message: &str) {
 fn fail(err: Error) -> i32 {
     set_error(&err.to_string());
     match err {
-        Error::Integrity { .. } => KS_ERR_AUTHENTICATION_FAILED,
+        Error::Integrity { .. } | Error::AuditIntegrity(_) => KS_ERR_AUTHENTICATION_FAILED,
         Error::OnLegalHold => KS_ERR_LEGAL_HOLD,
         Error::PurposeRequired | Error::ReasonRequired | Error::NullSubject { .. } => {
             KS_ERR_INVALID_ARGUMENT

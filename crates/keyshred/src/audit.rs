@@ -216,10 +216,97 @@ fn store_err(e: StoreError) -> Error {
     Error::Audit(e.to_string())
 }
 
+const NOT_FOUND: &str = "no audit log found at this location";
+
+/// The result of verifying an audit log's hash chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditSummary {
+    /// Number of entries, all verified.
+    pub entries: u64,
+    /// The newest entry's hash: record it elsewhere to detect a later
+    /// truncation of the log.
+    pub head_hash: Option<String>,
+    /// The newest entry's time, RFC 3339 in UTC.
+    pub head_at: Option<String>,
+}
+
+async fn get_json_at<T: for<'de> Deserialize<'de>>(
+    blobs: &dyn BlobStore,
+    path: &str,
+) -> Result<Option<T>, Error> {
+    match blobs.get(path).await.map_err(store_err)? {
+        None => Ok(None),
+        Some(blob) => serde_json::from_slice(&blob.bytes)
+            .map(Some)
+            .map_err(|_| Error::Audit(format!("{path} is malformed"))),
+    }
+}
+
+async fn read_entries(blobs: &dyn BlobStore) -> Result<Vec<AuditRecord>, Error> {
+    let mut out = Vec::new();
+    while let Some(e) = get_json_at::<AuditRecord>(blobs, &entry_path(out.len() as u64 + 1)).await?
+    {
+        out.push(e);
+    }
+    Ok(out)
+}
+
+/// Verify the hash chain of the audit log in `blobs`: sequence numbers, links
+/// and hashes, and that no entries are missing before the recorded head.
+/// Needs read access to the log only: no KMS, no key store. Fails if there is
+/// no audit log at `blobs`.
+pub async fn verify_chain(blobs: &dyn BlobStore) -> Result<AuditSummary, Error> {
+    if blobs.get(META_PATH).await.map_err(store_err)?.is_none() {
+        return Err(Error::Audit(NOT_FOUND.into()));
+    }
+    let entries = read_entries(blobs).await?;
+    let mut prev = GENESIS.to_string();
+    for (i, e) in entries.iter().enumerate() {
+        let expected_seq = i as u64 + 1;
+        if e.seq != expected_seq || e.prev_hash != prev || e.compute_hash()? != e.hash {
+            return Err(Error::AuditIntegrity(format!(
+                "audit log entry {expected_seq} is altered or out of place"
+            )));
+        }
+        prev = e.hash.clone();
+    }
+    if let Some(head) = get_json_at::<Head>(blobs, HEAD_PATH).await? {
+        if head.seq > entries.len() as u64 {
+            return Err(Error::AuditIntegrity(format!(
+                "audit log is missing entries after {} (head is at {})",
+                entries.len(),
+                head.seq
+            )));
+        }
+    }
+    let last = entries.last();
+    Ok(AuditSummary {
+        entries: entries.len() as u64,
+        head_hash: last.map(|e| e.hash.clone()),
+        head_at: last.map(|e| e.at.clone()),
+    })
+}
+
 impl AuditLog {
     /// Open the audit log at `blobs`, creating it (with a new audit key wrapped
     /// by `kms`) if it does not exist.
     pub async fn open_or_init(blobs: Arc<dyn BlobStore>, kms: Arc<dyn Kms>) -> Result<Self, Error> {
+        Ok(Self::open_or_create(blobs, kms, true).await?.0)
+    }
+
+    /// Open an existing audit log. Fails if there is none at `blobs`, so a
+    /// mistyped location is reported instead of starting a new, empty log.
+    pub async fn open(blobs: Arc<dyn BlobStore>, kms: Arc<dyn Kms>) -> Result<Self, Error> {
+        Ok(Self::open_or_create(blobs, kms, false).await?.0)
+    }
+
+    /// Open the log, or with `create` make it if absent. Returns whether it
+    /// was created.
+    pub(crate) async fn open_or_create(
+        blobs: Arc<dyn BlobStore>,
+        kms: Arc<dyn Kms>,
+        create: bool,
+    ) -> Result<(Self, bool), Error> {
         for _ in 0..2 {
             if let Some(blob) = blobs.get(META_PATH).await.map_err(store_err)? {
                 let meta: Meta = serde_json::from_slice(&blob.bytes)
@@ -240,7 +327,10 @@ impl AuditLog {
                         &[AUDIT_KEY_CONTEXT, meta.audit_id.as_bytes()].concat(),
                     )
                     .await?;
-                return Ok(AuditLog { blobs, audit_key });
+                return Ok((AuditLog { blobs, audit_key }, false));
+            }
+            if !create {
+                return Err(Error::Audit(NOT_FOUND.into()));
             }
             let mut id = [0u8; 16];
             OsRng.try_fill_bytes(&mut id).map_err(|_| Error::Rng)?;
@@ -263,10 +353,13 @@ impl AuditLog {
                 .map_err(store_err)?
             {
                 PutOutcome::Written(_) => {
-                    return Ok(AuditLog {
-                        blobs,
-                        audit_key: key,
-                    })
+                    return Ok((
+                        AuditLog {
+                            blobs,
+                            audit_key: key,
+                        },
+                        true,
+                    ))
                 }
                 PutOutcome::Conflict => continue, // created concurrently; open it
             }
@@ -366,40 +459,13 @@ impl AuditLog {
 
     /// Read every entry, in order.
     pub async fn entries(&self) -> Result<Vec<AuditRecord>, Error> {
-        let mut out = Vec::new();
-        while let Some((e, _)) = self
-            .get_json::<AuditRecord>(&entry_path(out.len() as u64 + 1))
-            .await?
-        {
-            out.push(e);
-        }
-        Ok(out)
+        read_entries(self.blobs.as_ref()).await
     }
 
     /// Check the whole chain: sequence numbers, links and hashes. Returns the
     /// number of entries, or an error naming the first bad entry.
     pub async fn verify(&self) -> Result<u64, Error> {
-        let entries = self.entries().await?;
-        let mut prev = GENESIS.to_string();
-        for (i, e) in entries.iter().enumerate() {
-            let expected_seq = i as u64 + 1;
-            if e.seq != expected_seq || e.prev_hash != prev || e.compute_hash()? != e.hash {
-                return Err(Error::Audit(format!(
-                    "audit log entry {expected_seq} is altered or out of place"
-                )));
-            }
-            prev = e.hash.clone();
-        }
-        if let Some((head, _)) = self.get_json::<Head>(HEAD_PATH).await? {
-            if head.seq > entries.len() as u64 {
-                return Err(Error::Audit(format!(
-                    "audit log is missing entries after {} (head is at {})",
-                    entries.len(),
-                    head.seq
-                )));
-            }
-        }
-        Ok(entries.len() as u64)
+        Ok(verify_chain(self.blobs.as_ref()).await?.entries)
     }
 
     /// The legal hold on a subject hash, if any.
