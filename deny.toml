@@ -1,0 +1,45 @@
+# cargo-deny: licences, security advisories, banned crates and sources for
+# every dependency, including those behind the aws, gcp and azure features.
+# Run: cargo deny --all-features check
+
+[graph]
+all-features = true
+
+[advisories]
+# RustSec advisories: vulnerabilities fail the build, and so do unmaintained
+# crates we depend on directly. Each ignore needs a reason and an issue link.
+unmaintained = "workspace"
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Permissive licences compatible with Apache-2.0 distribution.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.9
+# Reviewed one-off licences, allowed only for the crate named.
+exceptions = [
+    # Public-domain dedication; reached via arrow-array -> ahash -> const-random.
+    { crate = "tiny-keccak", allow = ["CC0-1.0"] },
+    # Mozilla's CA root certificates as data, used by rustls for cloud TLS.
+    { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Path dependencies inside this workspace carry versions too (needed for
+# crates.io), so wildcards are only path-only crates that are never published.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

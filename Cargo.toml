@@ -9,9 +9,11 @@ members = [
     "crates/keyshred-cli",
     "python",
 ]
+# Fuzz targets: a separate workspace built with nightly (see fuzz/README.md).
+exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/keyshred-io/keyshred"
@@ -21,10 +23,10 @@ rust-version = "1.95"
 
 [workspace.dependencies]
 # Internal crates. `version` is required for publishing to crates.io.
-keyshred-core = { path = "crates/keyshred-core", version = "0.0.1" }
-keyshred-kms = { path = "crates/keyshred-kms", version = "0.0.1" }
-keyshred-store = { path = "crates/keyshred-store", version = "0.0.1" }
-keyshred = { path = "crates/keyshred", version = "0.0.1" }
+keyshred-core = { path = "crates/keyshred-core", version = "0.1.0" }
+keyshred-kms = { path = "crates/keyshred-kms", version = "0.1.0" }
+keyshred-store = { path = "crates/keyshred-store", version = "0.1.0" }
+keyshred = { path = "crates/keyshred", version = "0.1.0" }
 
 # External crates.
 aes-gcm = "0.10"
@@ -55,6 +57,8 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 rustix = { version = "1", features = ["fs"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 tempfile = "3"
+# Property-based tests (dev-dependency only; no crypto).
+proptest = { version = "1", default-features = false, features = ["std"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 zeroize = { version = "1", features = ["derive"] }
 thiserror = "1"

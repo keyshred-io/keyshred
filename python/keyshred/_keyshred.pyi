@@ -43,12 +43,34 @@ class Client:
     def decrypt(
         self,
         data: Any,
-        policy: Policy,
-        table_name: str,
-        purpose: str,
+        policy: Policy | None = None,
+        table_name: str | None = None,
+        purpose: str | None = None,
         erased_column: str | None = None,
     ) -> pa.Table:
-        """Decrypt; forgotten subjects' values become null (flagged in erased_column if given)."""
+        """Decrypt; purpose is required. Without policy and table_name, uses the table's KeyShred metadata.
+
+        Forgotten subjects' values become null (flagged in erased_column if given).
+        """
+    def write_table(
+        self,
+        data: Any,
+        path: str | PathLike[str] | Any,
+        policy: Policy,
+        table_name: str,
+        **kwargs: Any,
+    ) -> None:
+        """Encrypt and write Parquet (kwargs go to pyarrow.parquet.write_table)."""
+    def read_table(
+        self,
+        path: str | PathLike[str] | Any,
+        purpose: str | None = None,
+        erased_column: str | None = None,
+        policy: Policy | None = None,
+        table_name: str | None = None,
+        **kwargs: Any,
+    ) -> pa.Table:
+        """Read Parquet and decrypt; purpose is required (kwargs go to pyarrow.parquet.read_table)."""
     def forget(self, subject_id: SubjectId, reason: str) -> dict[str, Any]:
         """Destroy the subject's key; returns the erasure certificate."""
     def place_legal_hold(self, subject_id: SubjectId, reason: str) -> bool: ...

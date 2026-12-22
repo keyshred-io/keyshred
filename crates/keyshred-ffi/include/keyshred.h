@@ -35,7 +35,7 @@ extern "C" {
 #define KS_ERR_KEY_ACCESS 10        /* key store, KMS or audit log failed (or no permission) */
 #define KS_ERR_INTERNAL 99
 
-/* Library version, e.g. "0.0.1". */
+/* Library version, e.g. "0.1.0". */
 const char *ks_version(void);
 
 /* Ciphertext length for a plaintext of plaintext_len bytes. */
