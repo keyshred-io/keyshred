@@ -1,7 +1,7 @@
 // Copyright 2026 DataToGo Limited
 // SPDX-License-Identifier: Apache-2.0
 
-//! Operator commands: `init`, `forget` and `audit verify`.
+//! Operator commands: `init`, `forget`, `hold` and `audit`.
 
 use crate::{Failure, Location};
 use keyshred::{Client, ClientConfig, ErasureOutcome, Error};
@@ -161,6 +161,14 @@ pub fn init(loc: &Location, shard_count: u32) -> Result<(), Failure> {
     Ok(())
 }
 
+fn subject_bytes(subject: &str, hex_subject: bool) -> Result<Vec<u8>, Failure> {
+    if hex_subject {
+        hex::decode(subject).map_err(|_| Failure::usage("--hex: subject is not valid hex"))
+    } else {
+        Ok(subject.as_bytes().to_vec())
+    }
+}
+
 /// Ask the operator to retype the subject id. Refuses when not interactive.
 fn confirm(subject: &str) -> Result<(), Failure> {
     if !std::io::stdin().is_terminal() {
@@ -198,11 +206,7 @@ pub fn forget(
     if reason.trim().is_empty() {
         return Err(Failure::usage("--reason must not be empty"));
     }
-    let subject_bytes = if hex_subject {
-        hex::decode(subject).map_err(|_| Failure::usage("--hex: subject is not valid hex"))?
-    } else {
-        subject.as_bytes().to_vec()
-    };
+    let subject_bytes = subject_bytes(subject, hex_subject)?;
     let (config, _) = loc.config()?;
     if let Some(path) = output {
         if path.exists() {
@@ -281,6 +285,199 @@ pub fn audit_verify(loc: &Location, json: bool) -> Result<(), Failure> {
             println!("newest entry {at}, hash {hash}");
             println!("(record this hash elsewhere to detect a later truncation)");
         }
+    }
+    Ok(())
+}
+
+/// Audit actions, as stored and as accepted by `audit export --action`.
+pub const ACTIONS: [&str; 6] = [
+    "encrypt",
+    "decrypt",
+    "forget",
+    "forget_refused",
+    "hold_placed",
+    "hold_released",
+];
+
+fn describe(hold: &keyshred::LegalHold) -> String {
+    format!(
+        "\"{}\" (placed by {} at {})",
+        hold.reason, hold.actor, hold.placed_at
+    )
+}
+
+/// An existing client for hold commands, and the subject's current hold.
+fn hold_context(
+    loc: &Location,
+    subject: &[u8],
+) -> Result<
+    (
+        tokio::runtime::Runtime,
+        Client,
+        String,
+        Option<keyshred::LegalHold>,
+    ),
+    Failure,
+> {
+    let (config, _) = loc.config()?;
+    let rt = runtime()?;
+    let client = rt.block_on(Client::open_existing(config)).map_err(sdk)?;
+    let hash = client.audit().subject_hash(subject);
+    let current = rt.block_on(client.audit().legal_hold(&hash)).map_err(sdk)?;
+    Ok((rt, client, hash, current))
+}
+
+fn require_reason(reason: &str) -> Result<(), Failure> {
+    if reason.trim().is_empty() {
+        return Err(Failure::usage("--reason must not be empty"));
+    }
+    Ok(())
+}
+
+pub fn hold_place(
+    loc: &Location,
+    subject: &str,
+    hex_subject: bool,
+    reason: &str,
+    replace: bool,
+) -> Result<(), Failure> {
+    require_reason(reason)?;
+    let bytes = subject_bytes(subject, hex_subject)?;
+    let (rt, client, _, current) = hold_context(loc, &bytes)?;
+    match &current {
+        Some(h) if h.reason == reason => {
+            println!("subject {subject} is already on hold for this reason; nothing changed");
+            return Ok(());
+        }
+        Some(h) if !replace => {
+            return Err(Failure::usage(format!(
+                "subject {subject} is already on hold: {}. A subject has one hold at a \
+                 time: pass --replace to replace it",
+                describe(h)
+            )));
+        }
+        _ => {}
+    }
+    rt.block_on(client.place_legal_hold(&bytes, reason))
+        .map_err(sdk)?;
+    match current {
+        Some(previous) => println!(
+            "hold on subject {subject} replaced; previous hold: {}",
+            describe(&previous)
+        ),
+        None => println!("hold placed on subject {subject}; forget will refuse it until released"),
+    }
+    Ok(())
+}
+
+pub fn hold_release(
+    loc: &Location,
+    subject: &str,
+    hex_subject: bool,
+    reason: &str,
+) -> Result<(), Failure> {
+    require_reason(reason)?;
+    let bytes = subject_bytes(subject, hex_subject)?;
+    let (rt, client, _, current) = hold_context(loc, &bytes)?;
+    let released = match current {
+        None => false,
+        Some(_) => rt
+            .block_on(client.release_legal_hold(&bytes, reason))
+            .map_err(sdk)?,
+    };
+    match (released, current) {
+        (true, Some(h)) => println!(
+            "hold on subject {subject} released; it was {}",
+            describe(&h)
+        ),
+        _ => println!("subject {subject} is not on hold; nothing changed"),
+    }
+    Ok(())
+}
+
+pub fn hold_show(loc: &Location, subject: &str, hex_subject: bool) -> Result<(), Failure> {
+    let bytes = subject_bytes(subject, hex_subject)?;
+    let (_, _, _, current) = hold_context(loc, &bytes)?;
+    match current {
+        Some(h) => println!("subject {subject} is on hold: {}", describe(&h)),
+        None => println!("subject {subject} is not on hold"),
+    }
+    Ok(())
+}
+
+pub fn audit_export(
+    loc: &Location,
+    output: Option<&PathBuf>,
+    after: Option<u64>,
+    actions: &[String],
+    unverified: bool,
+) -> Result<(), Failure> {
+    let location = loc.audit_location()?;
+    if let Some(path) = output {
+        if path.exists() {
+            return Err(Failure::usage(format!("{} already exists", path.display())));
+        }
+    }
+    let rt = runtime()?;
+    let (entries, summary) = rt
+        .block_on(keyshred::read_audit(&location, !unverified))
+        .map_err(sdk)?;
+    if unverified {
+        // Still say whether the chain is intact, without stopping the export.
+        if let Err(e) = rt.block_on(keyshred::verify_audit(&location)) {
+            eprintln!("warning: {e}");
+        }
+    }
+    let total = entries.len();
+    let selected: Vec<&keyshred::AuditRecord> = entries
+        .iter()
+        .filter(|e| after.is_none_or(|n| e.seq > n))
+        .filter(|e| {
+            actions.is_empty()
+                || serde_json::to_value(e.action)
+                    .ok()
+                    .and_then(|v| v.as_str().map(|a| actions.iter().any(|x| x == a)))
+                    .unwrap_or(false)
+        })
+        .collect();
+
+    let mut out: Box<dyn Write> = match output {
+        None => Box::new(std::io::BufWriter::new(std::io::stdout().lock())),
+        Some(path) => Box::new(std::io::BufWriter::new(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .map_err(|e| Failure::error(format!("cannot create {}: {e}", path.display())))?,
+        )),
+    };
+    let write = |out: &mut Box<dyn Write>| -> std::io::Result<()> {
+        for e in &selected {
+            serde_json::to_writer(&mut *out, e)?;
+            out.write_all(b"\n")?;
+        }
+        out.flush()
+    };
+    match write(&mut out) {
+        Ok(()) => {}
+        // The reader stopped early (for example `| head`): not an error.
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
+        Err(e) => {
+            drop(out);
+            if let Some(path) = output {
+                std::fs::remove_file(path).ok();
+            }
+            return Err(Failure::error(format!("export failed: {e}")));
+        }
+    }
+    let check = if summary.is_some() {
+        "hash chain verified"
+    } else {
+        "hash chain NOT verified"
+    };
+    eprintln!("exported {} of {total} entries ({check})", selected.len());
+    if let Some(path) = output {
+        eprintln!("written to {}", path.display());
     }
     Ok(())
 }

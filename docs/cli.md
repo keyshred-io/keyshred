@@ -8,7 +8,9 @@ SDK as the Python package and works on the same stores.
 |---|---|
 | `keyshred init` | Create the key store and audit log if missing, and check storage and KMS |
 | `keyshred forget <subject> --reason <text>` | Erase a data subject and print the erasure certificate |
+| `keyshred hold place / release / show <subject>` | Keep a subject's data while a legal matter is open |
 | `keyshred audit verify` | Check the audit log's hash chain |
+| `keyshred audit export` | Export audit entries as JSON Lines |
 | `keyshred version`, `selftest` | Version, and a check of this build against the test vectors |
 
 `keyshred --help` and `keyshred <command> --help` show every option.
@@ -110,6 +112,36 @@ lifetime (default 60 seconds). Copies of the key store in backups remain
 recoverable until they expire: see the
 [threat model](threat-model.md#conditions-for-crypto-shredding-to-hold).
 
+## `keyshred hold`
+
+A legal hold keeps a subject's data, for example during litigation or a
+regulator's investigation, even if an erasure request arrives. `forget`
+refuses a subject on hold (exit code 3) and records the refusal.
+
+```
+$ keyshred hold place 4711 --reason "litigation L-17"
+hold placed on subject 4711; forget will refuse it until released
+$ keyshred hold show 4711
+subject 4711 is on hold: "litigation L-17" (placed by cli:jane at 2026-12-22T21:40:02Z)
+$ keyshred hold release 4711 --reason "L-17 closed"
+hold on subject 4711 released; it was "litigation L-17" (placed by cli:jane at …)
+```
+
+- `--reason` is required for `place` and `release`, and both are recorded in
+  the audit log. `show` changes nothing and is not recorded.
+- **A subject has one hold at a time.** Placing a hold with the same reason
+  again changes nothing. Placing one with a different reason is refused,
+  and the existing hold is shown, unless you pass `--replace`. Releasing a
+  replaced hold releases it for every matter, so when two matters cover the
+  same person, keep a single hold until both are closed. (Several holds per
+  subject are planned.)
+- Releasing a subject that is not on hold is not an error.
+- Holds are stored with the audit log under the pseudonymous subject hash,
+  never the subject id. `--hex` works as for `forget`.
+
+Retention schedules that erase or keep data automatically are planned; until
+then, run `hold` and `forget` from your case-management process.
+
 ## `keyshred audit verify`
 
 ```
@@ -132,15 +164,41 @@ for monitoring. Store `head_hash` somewhere the audit bucket's writers cannot
 change. If a later check shows fewer entries, or a different hash at that
 position, the log was truncated or rewritten.
 
+## `keyshred audit export`
+
+```bash
+keyshred --audit s3://acme-keyshred-audit/prod audit export -o audit-2026-12.jsonl
+keyshred audit export --action forget,forget_refused     # erasures only
+keyshred audit export --after 1834 >> siem-feed.jsonl     # incremental
+```
+
+This writes one JSON object per line (JSON Lines), exactly as stored: `seq`,
+`at`, `actor`, `action`, then `table`, `columns`, `rows`, `subjects`,
+`subject_hash`, `key_id`, `purpose` and `outcome` where present, and `prev_hash`
+and `hash`. Entries never contain subject ids or personal data, so the
+export can go to a SIEM, a data protection officer or an auditor.
+
+- **The chain is verified first.** If it is broken, nothing is exported and
+  the exit code is 4. `--unverified` exports anyway, to investigate a damaged
+  log, and prints the integrity failure as a warning.
+- **Filters:** `--after SEQ` exports only newer entries, for incremental
+  feeds (keep the last `seq` you exported). `--action` takes `encrypt`,
+  `decrypt`, `forget`, `forget_refused`, `hold_placed` and `hold_released`,
+  repeated or comma-separated.
+- `-o FILE` writes to a new file (never overwriting one); otherwise entries go
+  to standard output and the summary goes to standard error.
+- Like `verify`, it needs read access to the audit log only. It reads the
+  whole log on every run, even with `--after`, to verify the chain.
+
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
 | 0 | Success |
 | 1 | Error (storage, KMS, configuration, no store at this location) |
-| 2 | Usage error, or confirmation refused or missing |
+| 2 | Usage error, confirmation refused or missing, or a hold would be replaced without `--replace` |
 | 3 | `forget` refused: the subject is on legal hold |
-| 4 | `audit verify`: the audit log was altered, reordered or truncated |
+| 4 | `audit verify` or `audit export`: the audit log was altered, reordered or truncated |
 
 ## Permissions each command needs
 
@@ -150,7 +208,9 @@ Give each person or job only what its command needs. For AWS:
 |---|---|---|---|
 | `init` | read, write | read, write | `Encrypt`, `Decrypt` |
 | `forget` | read, write | read, write | `Encrypt`, `Decrypt` |
-| `audit verify` | none | read | none |
+| `hold place`, `release` | read | read, write | `Decrypt` |
+| `hold show` | read | read | `Decrypt` |
+| `audit verify`, `audit export` | none | read | none |
 
 `forget` overwrites the subject's shard, re-sealed under a new shard key,
 so it needs both `Decrypt` (to unwrap the old shard key) and `Encrypt` (to
