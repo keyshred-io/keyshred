@@ -251,15 +251,20 @@ async fn read_entries(blobs: &dyn BlobStore) -> Result<Vec<AuditRecord>, Error> 
     Ok(out)
 }
 
-/// Verify the hash chain of the audit log in `blobs`: sequence numbers, links
-/// and hashes, and that no entries are missing before the recorded head.
-/// Needs read access to the log only: no KMS, no key store. Fails if there is
-/// no audit log at `blobs`.
-pub async fn verify_chain(blobs: &dyn BlobStore) -> Result<AuditSummary, Error> {
+/// Every entry of the audit log in `blobs`, and its recorded head. Fails if
+/// there is no audit log at `blobs`.
+async fn load(blobs: &dyn BlobStore) -> Result<(Vec<AuditRecord>, Option<Head>), Error> {
     if blobs.get(META_PATH).await.map_err(store_err)?.is_none() {
         return Err(Error::Audit(NOT_FOUND.into()));
     }
     let entries = read_entries(blobs).await?;
+    let head = get_json_at::<Head>(blobs, HEAD_PATH).await?;
+    Ok((entries, head))
+}
+
+/// Check sequence numbers, links and hashes, and that no entries are missing
+/// before the recorded head.
+fn check_chain(entries: &[AuditRecord], head: Option<&Head>) -> Result<AuditSummary, Error> {
     let mut prev = GENESIS.to_string();
     for (i, e) in entries.iter().enumerate() {
         let expected_seq = i as u64 + 1;
@@ -270,7 +275,7 @@ pub async fn verify_chain(blobs: &dyn BlobStore) -> Result<AuditSummary, Error> 
         }
         prev = e.hash.clone();
     }
-    if let Some(head) = get_json_at::<Head>(blobs, HEAD_PATH).await? {
+    if let Some(head) = head {
         if head.seq > entries.len() as u64 {
             return Err(Error::AuditIntegrity(format!(
                 "audit log is missing entries after {} (head is at {})",
@@ -285,6 +290,30 @@ pub async fn verify_chain(blobs: &dyn BlobStore) -> Result<AuditSummary, Error> 
         head_hash: last.map(|e| e.hash.clone()),
         head_at: last.map(|e| e.at.clone()),
     })
+}
+
+/// Verify the hash chain of the audit log in `blobs`: sequence numbers, links
+/// and hashes, and that no entries are missing before the recorded head.
+/// Needs read access to the log only: no KMS, no key store. Fails if there is
+/// no audit log at `blobs`.
+pub async fn verify_chain(blobs: &dyn BlobStore) -> Result<AuditSummary, Error> {
+    let (entries, head) = load(blobs).await?;
+    check_chain(&entries, head.as_ref())
+}
+
+/// Read every entry of the audit log in `blobs`, oldest first, after checking
+/// the hash chain (unless `verify` is false). Read access only.
+pub async fn read_chain(
+    blobs: &dyn BlobStore,
+    verify: bool,
+) -> Result<(Vec<AuditRecord>, Option<AuditSummary>), Error> {
+    let (entries, head) = load(blobs).await?;
+    let summary = if verify {
+        Some(check_chain(&entries, head.as_ref())?)
+    } else {
+        None
+    };
+    Ok((entries, summary))
 }
 
 impl AuditLog {

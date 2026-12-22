@@ -31,6 +31,12 @@ stated purpose, and `forget` erases a subject without rewriting files.
   `--json` for monitoring). Configured by flags, `KEYSHRED_*` environment
   variables, or `--local DIR`. Exit codes 3 (legal hold) and 4 (audit
   integrity).
+- `keyshred hold place | release | show`: legal holds from the command
+  line. Placing a hold with a different reason is refused unless
+  `--replace` is given, because a subject has one hold at a time.
+- `keyshred audit export`: JSON Lines export of the audit log (no personal
+  data), verified first; `--after SEQ`, `--action`, `--output`,
+  `--unverified`. Rust SDK: `keyshred::read_audit(location, verify)`.
 - Rust SDK: `Client::init` with an `InitReport`, `Client::open_existing`
   (never creates a store or development key, so a mistyped location fails),
   `keyshred::verify_audit(location)` returning an `AuditSummary`,
