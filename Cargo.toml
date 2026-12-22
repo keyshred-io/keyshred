@@ -31,7 +31,7 @@ keyshred = { path = "crates/keyshred", version = "0.1.0" }
 # External crates.
 aes-gcm = "0.10"
 # SHA-256 for the shard index (RustCrypto, same family as aes-gcm).
-sha2 = "0.10"
+sha2 = "0.11"
 # Object-safe async traits for the key store and KMS (no crypto; object_store
 # and the cloud SDKs use it too).
 async-trait = "0.1"
