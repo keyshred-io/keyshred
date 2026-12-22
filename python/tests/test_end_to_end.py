@@ -74,6 +74,52 @@ def test_parquet_round_trip_and_forget(ks, policy, tmp_path):
     assert ks.forget(4711, reason="again")["outcome"] == "no_key_found"
 
 
+def test_files_describe_themselves(ks, policy, tmp_path):
+    path = tmp_path / "customers.parquet"
+    ks.write_table(customers(), path, policy, table_name="customers")
+    meta = pq.read_schema(path).metadata
+    assert meta[b"keyshred.table"] == b"customers"
+    assert meta[b"keyshred.subject"] == b"customer_id"
+
+    # Plain pyarrow (an AI agent with no keys) sees ciphertext, clear amounts.
+    row = pq.read_table(path).to_pylist()[0]
+    assert row["customer_id"] == 4711 and row["amount"] == 10.5
+    assert isinstance(row["email"], bytes) and b"ada" not in row["email"]
+
+    # No policy needed to read it back.
+    back = ks.read_table(path, purpose="support case 991")
+    assert back.to_pylist()[0]["email"] == "ada@example.com"
+    assert back.schema.metadata is None or b"keyshred.table" not in back.schema.metadata
+    assert ks.decrypt(pq.read_table(path), purpose="pytest").equals(back)
+
+    ks.forget(4711, reason="erasure request 2026-001")
+    after = ks.read_table(path, purpose="pytest", erased_column="erased")
+    assert after.column("erased").to_pylist() == [True, False, True]
+    assert after.column("email").to_pylist() == [None, "bob@example.com", None]
+
+    # pyarrow.parquet keyword arguments pass through.
+    clear = ks.read_table(path, purpose="pytest", columns=["customer_id", "amount"])
+    assert clear.column_names == ["customer_id", "amount"]
+    actions = [e["action"] for e in ks.audit_entries()]
+    assert actions == ["encrypt", "decrypt", "decrypt", "forget", "decrypt"]
+
+
+def test_self_described_errors(ks, policy, tmp_path):
+    path = tmp_path / "customers.parquet"
+    ks.write_table(customers(), path, policy, table_name="customers")
+    with pytest.raises(ValueError, match="purpose"):
+        ks.read_table(path)
+    with pytest.raises(ValueError):
+        ks.read_table(path, purpose="")
+    with pytest.raises(ValueError, match="both"):
+        ks.read_table(path, purpose="pytest", policy=policy)
+    # Metadata stripped by another tool: name the policy instead.
+    bare = pq.read_table(path).replace_schema_metadata(None)
+    with pytest.raises(keyshred.PolicyError, match="metadata"):
+        ks.decrypt(bare, purpose="pytest")
+    assert ks.decrypt(bare, policy, table_name="customers", purpose="pytest").num_rows == 3
+
+
 def test_accepts_record_batches_and_readers(ks, policy):
     batch = customers().to_batches()[0]
     assert ks.encrypt(batch, policy, table_name="customers").num_rows == 3

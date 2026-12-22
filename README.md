@@ -1,5 +1,11 @@
 # KeyShred
 
+[![CI](https://github.com/keyshred-io/keyshred/actions/workflows/ci.yml/badge.svg)](https://github.com/keyshred-io/keyshred/actions/workflows/ci.yml)
+[![Python](https://github.com/keyshred-io/keyshred/actions/workflows/python.yml/badge.svg)](https://github.com/keyshred-io/keyshred/actions/workflows/python.yml)
+[![Fuzz](https://github.com/keyshred-io/keyshred/actions/workflows/fuzz.yml/badge.svg)](https://github.com/keyshred-io/keyshred/actions/workflows/fuzz.yml)
+[![Licence: Apache-2.0](https://img.shields.io/badge/licence-Apache--2.0-blue.svg)](LICENSE)
+[![MSRV 1.95](https://img.shields.io/badge/rust-1.95%2B-orange.svg)](Cargo.toml)
+
 **Crypto-shredding for the lakehouse.** Destroy the key, not the data.
 
 KeyShred encrypts personal data field by field, with a separate key for every
@@ -17,8 +23,14 @@ rewritten.
   can obtain keys, not by SQL permissions, so a different query, direct file
   access or a prompt injection cannot get around it.
 
-> **Status: early development (v0.0.x).** The encryption format is a draft and
-> the APIs will change. Do not use it to protect production data yet.
+> **Status: early development (0.1.0, first working release).** The encryption
+> format is a draft and the APIs will change. Do not use it to protect
+> production data yet.
+
+**Try it:** [examples/customers](examples/customers) takes a customer table
+from a source database to an encrypted Parquet file in the lake. An AI agent
+reads it and sees ciphertext, an administrator reads plaintext with a stated
+purpose, and one customer is erased.
 
 ## What exists today
 
@@ -27,7 +39,8 @@ rewritten.
 | [`crates/keyshred-core`](crates/keyshred-core) | The encryption format (AES-256-GCM, per-subject key, context-bound) in Rust. No I/O. |
 | [`crates/keyshred`](crates/keyshred) | The SDK: YAML policies, encrypt and decrypt Arrow record batches, `forget` with legal holds and erasure certificates, hash-chained audit log |
 | [`crates/keyshred-store`](crates/keyshred-store), [`crates/keyshred-kms`](crates/keyshred-kms) | Key store (sharded format on a local folder or object storage: S3 and S3-compatible, GCS, Azure Blob) and KMS (AWS KMS, development key) |
-| [`python/`](python) | The Python package (`keyshred`, not yet on PyPI): encrypt and decrypt pyarrow, Polars or DuckDB data, `forget`, legal holds |
+| [`python/`](python) | The Python package (`keyshred`, not yet on PyPI): encrypt and decrypt pyarrow, Polars or DuckDB data, read and write self-describing encrypted Parquet, `forget`, legal holds |
+| [`examples/customers`](examples/customers) | End-to-end sample: encrypt at ingest, what an AI agent sees, audited admin access, erasure (tested in CI) |
 | [`crates/keyshred-ffi`](crates/keyshred-ffi) | C interface: `libkeyshred.a` and [`keyshred.h`](crates/keyshred-ffi/include/keyshred.h) |
 | [`crates/keyshred-cli`](crates/keyshred-cli) | The `keyshred` command: `version`, `selftest`, `dev-key` |
 | [`docs/spec/encryption-format.md`](docs/spec/encryption-format.md), [`docs/spec/key-store-format.md`](docs/spec/key-store-format.md) | Byte-level formats of encrypted values and of the key store: the contract between implementations |
@@ -112,9 +125,18 @@ Crypto-shredding is widely accepted as a way to erase personal data, but its
 legal standing is not settled in every jurisdiction. Take your own legal
 advice.
 
+## Contributing
+
+Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md) and the
+[Code of Conduct](CODE_OF_CONDUCT.md). Parsers of untrusted input are fuzzed
+([fuzz/](fuzz)), the format's security properties have property-based tests,
+and every dependency is checked for licences and advisories
+([deny.toml](deny.toml)).
+
 ## Security
 
 Please report vulnerabilities privately: see [SECURITY.md](SECURITY.md).
+The cryptographic design has not yet been independently reviewed.
 
 ## Licence
 

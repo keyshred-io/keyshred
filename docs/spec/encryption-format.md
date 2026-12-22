@@ -117,6 +117,24 @@ column is `LargeBinary` (Parquet `BYTE_ARRAY`), with field metadata:
 A reader restores the original type from `keyshred.original_type`, or returns
 binary if the metadata was lost (for example after a tool rewrote the file).
 
+**Table metadata.** A writer also records, in the schema (file-level)
+metadata, where each value's context comes from:
+
+| Key | Value |
+|---|---|
+| `keyshred.table` | The table name bound into every value's AAD |
+| `keyshred.subject` | The name of the subject column |
+
+With these, a reader can decrypt every column marked `keyshred.encryption`
+without a policy. A writer must refuse to add encrypted columns to a batch
+whose existing `keyshred.table` or `keyshred.subject` differs from its own.
+The metadata is a hint, not a security boundary. Each value is still
+authenticated against its table, column and subject, so altered metadata can
+make values fail to decrypt, or show them as erased, but never yields another
+value's plaintext. If the metadata is missing, the reader needs the table
+name and subject column from a policy. A reader that decrypts every
+encrypted column removes both keys from its output.
+
 **Erased values.** When decrypting a value whose subject has no key, or whose
 key id differs from the subject's current key (the subject was forgotten and
 later received a new key), the result is null with an erased flag. If the key
