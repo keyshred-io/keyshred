@@ -18,7 +18,8 @@ class Short:
         self.value = value
 
     def __repr__(self) -> str:
-        return repr(self.value[:12])[:-1] + "…'"
+        r = repr(self.value[:12])  # b'...' or b"..." depending on the bytes
+        return r[:-1] + "…" + r[-1]
 
 
 def short(value):

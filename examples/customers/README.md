@@ -109,6 +109,15 @@ $ python admin.py
  'country': 'GB', ..., 'amount': 10.5, 'erased': True}
 ```
 
+Operators can do the same without Python, using the
+[`keyshred` command](../../docs/cli.md):
+
+```
+$ keyshred --local .keyshred forget 4711 --reason "erasure request 2026-001"
+$ keyshred --local .keyshred audit verify
+ok: 3 entries, hash chain intact
+```
+
 `forget` checks for a legal hold, destroys the customer's key, writes an
 audit entry and returns an erasure certificate. The certificate holds a keyed
 hash of the customer id, never the id itself. `lake/customers.parquet` is
