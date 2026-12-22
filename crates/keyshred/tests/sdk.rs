@@ -575,3 +575,29 @@ async fn init_reports_and_open_existing_never_creates() {
         Err(Error::Audit(_))
     ));
 }
+
+#[tokio::test]
+async fn audit_export_reads_and_verifies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("ks");
+    let (ks, _) = Client::init(local_config(&dir)).await.unwrap();
+    ks.encrypt(&batch(), &policy(), "customers").await.unwrap();
+    ks.forget(b"4711", "erasure request").await.unwrap();
+    let audit = local_config(&dir).audit;
+
+    let (entries, summary) = keyshred::read_audit(&audit, true).await.unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(summary.unwrap().entries, 2);
+    assert_eq!(entries, ks.audit().entries().await.unwrap());
+
+    let first = dir.join("audit/v1/log/000000000001.json");
+    let text = std::fs::read_to_string(&first).unwrap();
+    std::fs::write(&first, text.replace("customers", "Customers")).unwrap();
+    assert!(matches!(
+        keyshred::read_audit(&audit, true).await,
+        Err(Error::AuditIntegrity(_))
+    ));
+    let (raw, none) = keyshred::read_audit(&audit, false).await.unwrap();
+    assert_eq!(raw.len(), 2);
+    assert!(none.is_none());
+}

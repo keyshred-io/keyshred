@@ -56,6 +56,21 @@ pub async fn verify_audit(location: &str) -> Result<AuditSummary, Error> {
     audit::verify_chain(blobs.as_ref()).await
 }
 
+/// Read every entry of the audit log at `location`, oldest first, for export.
+///
+/// With `verify`, the hash chain is checked first and the entries are
+/// returned only if it is intact, with a summary; without it, they are
+/// returned as stored (for investigating a damaged log). Needs read access to
+/// the audit log only. Entries contain no subject ids, only pseudonymous
+/// subject hashes.
+pub async fn read_audit(
+    location: &str,
+    verify: bool,
+) -> Result<(Vec<AuditRecord>, Option<AuditSummary>), Error> {
+    let blobs = config::blob_store(location, true)?;
+    audit::read_chain(blobs.as_ref(), verify).await
+}
+
 /// The KeyShred encryption format (version 1): per-value AES-256-GCM bound to
 /// table, column and subject.
 pub use keyshred_core as format;
