@@ -9,7 +9,9 @@ use arrow_array::{
     StringArray, StringViewArray,
 };
 use arrow_schema::DataType;
-use keyshred::{Action, Client, ErasureOutcome, Error, Policy, META_ORIGINAL_TYPE};
+use keyshred::{
+    Action, Client, ErasureOutcome, Error, Policy, META_ORIGINAL_TYPE, META_SUBJECT, META_TABLE,
+};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -431,4 +433,96 @@ async fn open_refuses_bad_locations_without_side_effects() {
     }
     assert!(!key.exists(), "a refused configuration created a KMS key");
     assert!(!std::path::Path::new("relative.key").exists());
+}
+
+/// `batch` with its schema metadata replaced.
+fn with_schema_metadata(batch: &RecordBatch, metadata: &[(&str, &str)]) -> RecordBatch {
+    let schema = batch.schema().as_ref().clone().with_metadata(
+        metadata
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect::<arrow_schema::Metadata>(),
+    );
+    RecordBatch::try_new(Arc::new(schema), batch.columns().to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn encrypted_batches_describe_themselves() {
+    let dir = tempfile::tempdir().unwrap();
+    let ks = client(dir.path()).await;
+    let original = batch();
+    let safe = ks.encrypt(&original, &policy(), "customers").await.unwrap();
+    let meta = safe.schema().metadata().clone();
+    assert_eq!(meta.get(META_TABLE).unwrap(), "customers");
+    assert_eq!(meta.get(META_SUBJECT).unwrap(), "customer_id");
+
+    // No policy needed: table, subject and columns come from the metadata.
+    let read = ks.decrypt_from_metadata(&safe, "unit test").await.unwrap();
+    assert_eq!(read.batch.columns(), original.columns());
+    assert!(
+        read.batch.schema().metadata().is_empty(),
+        "metadata removed"
+    );
+    assert_eq!(read.erased.true_count(), 0);
+
+    ks.forget(b"4711", "erasure request").await.unwrap();
+    let after = ks.decrypt_from_metadata(&safe, "unit test").await.unwrap();
+    assert_eq!(
+        after.erased.iter().flatten().collect::<Vec<_>>(),
+        [true, false, true]
+    );
+    assert_eq!(
+        after.batch.column_by_name("amount"),
+        original.column_by_name("amount")
+    );
+
+    // The audit log records the decryption like a policy-driven one.
+    let last = ks.audit().entries().await.unwrap().pop().unwrap();
+    assert_eq!(last.action, Action::Decrypt);
+    assert_eq!(last.table.as_deref(), Some("customers"));
+    assert_eq!(last.purpose.as_deref(), Some("unit test"));
+}
+
+#[tokio::test]
+async fn self_description_is_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let ks = client(dir.path()).await;
+    let safe = ks.encrypt(&batch(), &policy(), "customers").await.unwrap();
+
+    assert!(matches!(
+        ks.decrypt_from_metadata(&safe, " ").await,
+        Err(Error::PurposeRequired)
+    ));
+    // Metadata dropped by another tool: the caller must supply the policy.
+    let bare = with_schema_metadata(&safe, &[]);
+    assert!(matches!(
+        ks.decrypt_from_metadata(&bare, "unit test").await,
+        Err(Error::Schema(_))
+    ));
+    assert!(ks
+        .decrypt(&bare, &policy(), "customers", "unit test")
+        .await
+        .is_ok());
+    // Altered metadata never yields plaintext: the AAD still binds the table.
+    let moved = with_schema_metadata(
+        &safe,
+        &[(META_TABLE, "leads"), (META_SUBJECT, "customer_id")],
+    );
+    assert!(matches!(
+        ks.decrypt_from_metadata(&moved, "unit test").await,
+        Err(Error::Integrity { .. })
+    ));
+    // Values already encrypted for one table cannot be relabelled as another.
+    let leads = Policy::from_yaml(&POLICY.replace("customers", "leads")).unwrap();
+    let partly = with_schema_metadata(&batch(), &[(META_TABLE, "customers")]);
+    assert!(matches!(
+        ks.encrypt(&partly, &leads, "leads").await,
+        Err(Error::Schema(_))
+    ));
+    // Only clear columns: returned unchanged, no key used, nothing audited.
+    let entries = ks.audit().entries().await.unwrap().len();
+    let clear = safe.project(&[0, 5]).unwrap();
+    let read = ks.decrypt_from_metadata(&clear, "unit test").await.unwrap();
+    assert_eq!(read.batch, clear);
+    assert_eq!(ks.audit().entries().await.unwrap().len(), entries);
 }

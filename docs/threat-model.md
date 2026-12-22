@@ -39,6 +39,12 @@ implemented yet.
   call the KMS, it is a reader. Keep agent credentials separate.
 - **Plaintext that has already left the system**, for example earlier
   exports, logs or copies made before KeyShred was in place.
+- **Altered file metadata.** Encrypted files record their table and subject
+  column in the schema metadata, so they can be read without a policy.
+  Someone who can rewrite a file can change that metadata and make values
+  fail to decrypt or appear erased, but never read another value's
+  plaintext. Readers that must tell erasure apart from tampering should pass
+  the policy explicitly.
 - **Traffic analysis.** Ciphertext length reveals plaintext length. Which
   subjects appear in which files, and the unprotected columns, stay visible.
 - **Card sensitive authentication data.** CVV2/CVC2, PINs and track data must

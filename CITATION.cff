@@ -9,7 +9,7 @@ authors:
 repository-code: "https://github.com/keyshred-io/keyshred"
 url: "https://keyshred.io"
 license: Apache-2.0
-version: 0.0.1
+version: 0.1.0
 date-released: 2026-12-20
 keywords:
   - crypto-shredding
