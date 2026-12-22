@@ -17,7 +17,8 @@ use arrow_schema::{DataType, Field, Schema};
 use keyshred_core::{Context, KeyId};
 use keyshred_kms::{DevKms, Kms};
 use keyshred_store::{
-    BlobStore, Destroyed, KeyStore, LocalFolder, ShardedKeyStore, SubjectKey, DEFAULT_SHARD_COUNT,
+    BlobStore, Destroyed, KeyStore, LocalFolder, ShardedKeyStore, StoreError, SubjectKey,
+    DEFAULT_SHARD_COUNT,
 };
 use rand_core::{OsRng, RngCore};
 use std::collections::HashMap;
@@ -32,6 +33,24 @@ pub struct Decrypted {
     /// One entry per row: `true` where a protected value was present but its
     /// subject's key has been destroyed (the value is now null).
     pub erased: BooleanArray,
+}
+
+/// What [`Client::init`] found and did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InitReport {
+    /// The key store was created now (otherwise it already existed).
+    pub key_store_created: bool,
+    /// The audit log was created now (otherwise it already existed).
+    pub audit_created: bool,
+    /// Number of shards in the key store (fixed when it was created).
+    pub shard_count: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    OpenOrInit,
+    Existing,
+    Init,
 }
 
 /// Encrypts, decrypts and forgets, using a key store and an audit log.
@@ -72,6 +91,26 @@ impl Client {
     /// object storage or local folders, protected by a KMS. Creates the key
     /// store and audit log if they do not exist.
     pub async fn open(config: ClientConfig) -> Result<Self, Error> {
+        Ok(Self::open_with(config, Mode::OpenOrInit).await?.0)
+    }
+
+    /// Open a client whose key store and audit log must already exist.
+    /// Nothing is created (not even a development key file), so a mistyped
+    /// location fails instead of starting an empty store. Use this for
+    /// operations such as `forget`, where an empty store would wrongly report
+    /// that no key exists.
+    pub async fn open_existing(config: ClientConfig) -> Result<Self, Error> {
+        Ok(Self::open_with(config, Mode::Existing).await?.0)
+    }
+
+    /// Create the key store and audit log where they do not exist, check the
+    /// key store's storage (versioning must be off, also for an existing
+    /// store) and the KMS, and report what was found. Safe to run again.
+    pub async fn init(config: ClientConfig) -> Result<(Self, InitReport), Error> {
+        Self::open_with(config, Mode::Init).await
+    }
+
+    async fn open_with(config: ClientConfig, mode: Mode) -> Result<(Self, InitReport), Error> {
         if config.key_store.trim_end_matches('/') == config.audit.trim_end_matches('/') {
             return Err(Error::Config(
                 "the key store and the audit log must be in different locations".into(),
@@ -83,12 +122,48 @@ impl Client {
         // The audit log is append-only by design; versioning or Object Lock
         // there is welcome, so it is not checked.
         let audit_blobs = crate::config::blob_store(&config.audit, true)?;
-        let kms = crate::config::kms(&config.kms).await?;
-        let store = ShardedKeyStore::open_or_init(blobs, kms.clone(), config.shard_count)
-            .await?
-            .with_cache_ttl(config.cache_ttl);
-        let audit = AuditLog::open_or_init(audit_blobs, kms).await?;
-        Ok(Self::new(Arc::new(store), audit, config.actor))
+        let kms = crate::config::kms(&config.kms, mode != Mode::Existing).await?;
+        let (store, key_store_created) = match mode {
+            Mode::Existing => (
+                ShardedKeyStore::open(blobs.clone(), kms.clone()).await?,
+                false,
+            ),
+            Mode::OpenOrInit | Mode::Init => {
+                match ShardedKeyStore::open(blobs.clone(), kms.clone()).await {
+                    Err(StoreError::NotInitialised) => {
+                        match ShardedKeyStore::init(blobs.clone(), kms.clone(), config.shard_count)
+                            .await
+                        {
+                            Err(StoreError::AlreadyInitialised) => (
+                                ShardedKeyStore::open(blobs.clone(), kms.clone()).await?,
+                                false,
+                            ),
+                            other => (other?, true),
+                        }
+                    }
+                    other => (other?, false),
+                }
+            }
+        };
+        if mode == Mode::Init && !key_store_created {
+            // A new store was checked when created; check an existing one too.
+            blobs.ensure_no_versioning().await?;
+        }
+        let report = InitReport {
+            key_store_created,
+            audit_created: false,
+            shard_count: store.shard_count(),
+        };
+        let store = store.with_cache_ttl(config.cache_ttl);
+        let (audit, audit_created) =
+            AuditLog::open_or_create(audit_blobs, kms, mode != Mode::Existing).await?;
+        Ok((
+            Self::new(Arc::new(store), audit, config.actor),
+            InitReport {
+                audit_created,
+                ..report
+            },
+        ))
     }
 
     /// The audit log.

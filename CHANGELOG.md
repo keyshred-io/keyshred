@@ -24,6 +24,18 @@ stated purpose, and `forget` erases a subject without rewriting files.
   `pyarrow.parquet`.
 - [`examples/customers`](examples/customers): an end-to-end sample from a
   source database to an erased customer, run in CI.
+- The `keyshred` operator command ([docs/cli.md](docs/cli.md)): `init`
+  (create missing stores; check key-bucket versioning and the KMS; safe to
+  repeat), `forget` (confirmation or `--yes`, certificate to standard output
+  or `--output`), and `audit verify` (read access to the audit log only,
+  `--json` for monitoring). Configured by flags, `KEYSHRED_*` environment
+  variables, or `--local DIR`. Exit codes 3 (legal hold) and 4 (audit
+  integrity).
+- Rust SDK: `Client::init` with an `InitReport`, `Client::open_existing`
+  (never creates a store or development key, so a mistyped location fails),
+  `keyshred::verify_audit(location)` returning an `AuditSummary`,
+  `AuditLog::open`, and the `Error::AuditIntegrity` variant for a broken
+  hash chain (Python: `IntegrityError`; C: `KS_ERR_AUTHENTICATION_FAILED`).
 - Fuzz targets for value ciphertexts, value round trips, shard headers and
   bodies, and policy YAML ([fuzz/](fuzz)), run in CI on relevant pull
   requests and weekly.
@@ -36,6 +48,10 @@ stated purpose, and `forget` erases a subject without rewriting files.
   harbour).
 
 ### Changed
+
+- A broken audit-log hash chain is reported as `Error::AuditIntegrity`
+  instead of `Error::Audit`.
+- `DevKms::open` is public.
 
 - `encrypt` refuses to add columns to a batch whose KeyShred metadata names
   a different table or subject column.

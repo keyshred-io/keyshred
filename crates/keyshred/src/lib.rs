@@ -38,12 +38,23 @@ mod columns;
 mod config;
 mod policy;
 
-pub use audit::{Action, AuditLog, AuditRecord, LegalHold};
+pub use audit::{Action, AuditLog, AuditRecord, AuditSummary, LegalHold};
 pub use certificate::{ErasureCertificate, ErasureOutcome};
-pub use client::{Client, Decrypted};
+pub use client::{Client, Decrypted, InitReport};
 pub use columns::{ENCRYPTION_V1, META_ENCRYPTION, META_ORIGINAL_TYPE, META_SUBJECT, META_TABLE};
 pub use config::ClientConfig;
 pub use policy::{looks_like_sad, Policy, TablePolicy};
+
+/// Verify the hash chain of the audit log at `location` (a URL such as
+/// `s3://acme-keyshred-audit/prod` or `file:///var/lib/keyshred/audit`).
+///
+/// Needs read access to the audit log only: no KMS and no key store, so an
+/// auditor can check it without any key access. Fails if no audit log exists
+/// there, or if any entry was altered, reordered or removed.
+pub async fn verify_audit(location: &str) -> Result<AuditSummary, Error> {
+    let blobs = config::blob_store(location, true)?;
+    audit::verify_chain(blobs.as_ref()).await
+}
 
 /// The KeyShred encryption format (version 1): per-value AES-256-GCM bound to
 /// table, column and subject.
@@ -96,6 +107,10 @@ pub enum Error {
     /// The audit log could not be read or written.
     #[error("audit log error: {0}")]
     Audit(String),
+    /// The audit log's hash chain is broken: an entry was altered, reordered
+    /// or removed.
+    #[error("audit log integrity check failed: {0}")]
+    AuditIntegrity(String),
     /// The key store failed.
     #[error(transparent)]
     Store(#[from] keyshred_store::StoreError),

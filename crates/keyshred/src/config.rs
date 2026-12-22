@@ -90,12 +90,21 @@ fn absolute_path(path: &str, scheme: &str) -> Result<std::path::PathBuf, Error> 
     Ok(path)
 }
 
-/// Open a KMS from a URL.
-pub(crate) async fn kms(url: &str) -> Result<Arc<dyn Kms>, Error> {
+/// Open a KMS from a URL. With `create`, a missing development key file is
+/// created; without it, a missing file is an error.
+pub(crate) async fn kms(url: &str, create: bool) -> Result<Arc<dyn Kms>, Error> {
     if let Some(path) = url.strip_prefix("dev://") {
-        return Ok(Arc::new(DevKms::open_or_create(&absolute_path(
-            path, "dev",
-        )?)?));
+        let path = absolute_path(path, "dev")?;
+        return Ok(Arc::new(if create {
+            DevKms::open_or_create(&path)?
+        } else {
+            DevKms::open(&path).map_err(|e| match e {
+                keyshred_kms::KmsError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
+                    Error::Config("no development master key at this location".into())
+                }
+                other => other.into(),
+            })?
+        }));
     }
     #[cfg(feature = "aws")]
     if let Some(key) = url.strip_prefix("aws-kms://") {

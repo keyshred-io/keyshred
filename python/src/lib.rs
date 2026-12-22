@@ -54,7 +54,7 @@ fn to_py(err: SdkError) -> PyErr {
         SdkError::Policy(_) | SdkError::Schema(_) | SdkError::NullSubject { .. } => {
             PolicyError::new_err(msg)
         }
-        SdkError::Integrity { .. } => IntegrityError::new_err(msg),
+        SdkError::Integrity { .. } | SdkError::AuditIntegrity(_) => IntegrityError::new_err(msg),
         SdkError::OnLegalHold => LegalHoldError::new_err(msg),
         SdkError::PurposeRequired | SdkError::ReasonRequired => PyValueError::new_err(msg),
         _ => KeyShredError::new_err(msg),
