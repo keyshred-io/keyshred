@@ -1,0 +1,51 @@
+# Changelog
+
+All notable changes to KeyShred. Versions follow [semantic versioning](https://semver.org/):
+while the major version is 0, any minor release may change the API or the
+draft encryption format.
+
+## 0.1.0 (unreleased)
+
+The first working release: a Python job can encrypt personal columns at
+ingest, tools without keys see ciphertext, authorised readers decrypt with a
+stated purpose, and `forget` erases a subject without rewriting files.
+
+### Added
+
+- Self-describing encrypted data. `encrypt` records the table name and
+  subject column in the schema metadata (`keyshred.table`,
+  `keyshred.subject`), which Parquet keeps. See
+  [the format spec](docs/spec/encryption-format.md), section 6.
+- Rust SDK: `Client::decrypt_from_metadata(batch, purpose)` decrypts every
+  encrypted column without a policy.
+- Python: `Client.decrypt` works without `policy` and `table_name`;
+  `Client.write_table` (encrypt and write Parquet) and `Client.read_table`
+  (read Parquet and decrypt), passing extra keyword arguments to
+  `pyarrow.parquet`.
+- [`examples/customers`](examples/customers): an end-to-end sample from a
+  source database to an erased customer, run in CI.
+- Fuzz targets for value ciphertexts, value round trips, shard headers and
+  bodies, and policy YAML ([fuzz/](fuzz)), run in CI on relevant pull
+  requests and weekly.
+- Property-based tests of the format's security properties
+  (`crates/keyshred-core/tests/properties.rs`).
+- Dependency checks with `cargo-deny` (licences, RustSec advisories,
+  sources) in CI, and Dependabot updates.
+- `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, issue forms, a pull-request
+  template, and an expanded security policy (scope, timelines, safe
+  harbour).
+
+### Changed
+
+- `encrypt` refuses to add columns to a batch whose KeyShred metadata names
+  a different table or subject column.
+- Decrypting every encrypted column removes the KeyShred schema metadata
+  from the result.
+
+### Already in place before 0.1.0
+
+Encryption format v1 (AES-256-GCM, per-subject keys, context-bound AAD); the
+sharded key store on a local folder or object storage (S3 and S3-compatible,
+GCS, Azure Blob); AWS KMS and a development KMS; YAML policies that refuse
+card sensitive authentication data; legal holds; erasure certificates; a
+hash-chained audit log; the Python package; and the C interface.

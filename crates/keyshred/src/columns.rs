@@ -22,6 +22,10 @@ pub const META_ENCRYPTION: &str = "keyshred.encryption";
 pub const META_ORIGINAL_TYPE: &str = "keyshred.original_type";
 /// Value of [`META_ENCRYPTION`] for format version 1.
 pub const ENCRYPTION_V1: &str = "v1";
+/// Schema metadata key recording the table name the values are bound to.
+pub const META_TABLE: &str = "keyshred.table";
+/// Schema metadata key recording the subject column.
+pub const META_SUBJECT: &str = "keyshred.subject";
 
 /// Column types that can be encrypted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

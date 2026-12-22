@@ -1,0 +1,59 @@
+# Fuzz targets for KeyShred's parsers and codecs (cargo-fuzz, libFuzzer).
+# A separate workspace: it needs a nightly compiler and is never published.
+# See fuzz/README.md.
+[package]
+name = "keyshred-fuzz"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+keyshred-core = { path = "../crates/keyshred-core" }
+keyshred = { path = "../crates/keyshred" }
+
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "ciphertext"
+path = "fuzz_targets/ciphertext.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "value_roundtrip"
+path = "fuzz_targets/value_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "shard_header"
+path = "fuzz_targets/shard_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "shard_body"
+path = "fuzz_targets/shard_body.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy"
+path = "fuzz_targets/policy.rs"
+test = false
+doc = false
+bench = false

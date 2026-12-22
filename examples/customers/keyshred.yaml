@@ -1,0 +1,8 @@
+# KeyShred policy for the customers example.
+# Columns that identify a person are encrypted with that customer's own key.
+# Everything else stays in the clear, so aggregates and joins keep working.
+version: 1
+tables:
+  customers:
+    subject: customer_id
+    encrypt: [name, email, phone]
