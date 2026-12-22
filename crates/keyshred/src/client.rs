@@ -8,8 +8,8 @@ use crate::certificate::{
     ErasureCertificate, ErasureOutcome, STATEMENT_DESTROYED, STATEMENT_NO_KEY,
 };
 use crate::columns::{
-    build_plain, bytes_of, encrypted_metadata, subject_ids, Plain, META_ENCRYPTION,
-    META_ORIGINAL_TYPE,
+    build_plain, bytes_of, encrypted_metadata, subject_ids, Plain, ENCRYPTION_V1, META_ENCRYPTION,
+    META_ORIGINAL_TYPE, META_SUBJECT, META_TABLE,
 };
 use crate::{ClientConfig, Error, Policy};
 use arrow_array::{ArrayRef, BooleanArray, LargeBinaryArray, RecordBatch};
@@ -99,7 +99,10 @@ impl Client {
     /// Encrypt the policy's columns of `batch` for `table`. Each value is
     /// encrypted under its row's subject key (created if needed) and bound to
     /// the table, column and subject. Encrypted columns become `LargeBinary`
-    /// with their original type in the field metadata. Nulls stay null.
+    /// with their original type in the field metadata, and the schema
+    /// metadata records the table name and subject column, so the result (and
+    /// a Parquet file written from it) can be decrypted with
+    /// [`Client::decrypt_from_metadata`]. Nulls stay null.
     pub async fn encrypt(
         &self,
         batch: &RecordBatch,
@@ -111,6 +114,16 @@ impl Client {
 
         // Check every column before creating any key.
         let schema = batch.schema();
+        for (key, expected) in [(META_TABLE, table), (META_SUBJECT, tp.subject.as_str())] {
+            if let Some(found) = schema.metadata().get(key) {
+                if found != expected {
+                    return Err(Error::Schema(format!(
+                        "the batch already holds values encrypted with {key} '{found}', \
+                         not '{expected}'"
+                    )));
+                }
+            }
+        }
         let mut targets = Vec::new();
         for name in &tp.encrypt {
             let (idx, field) = schema
@@ -161,8 +174,11 @@ impl Client {
                 .with_metadata(encrypted_metadata(f.metadata(), kind));
         }
 
+        let mut metadata = schema.metadata().clone();
+        metadata.insert(META_TABLE, table);
+        metadata.insert(META_SUBJECT, tp.subject.as_str());
         let out = RecordBatch::try_new(
-            Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())),
+            Arc::new(Schema::new_with_metadata(fields, metadata)),
             columns,
         )?;
         self.audit
@@ -197,11 +213,77 @@ impl Client {
             return Err(Error::PurposeRequired);
         }
         let tp = policy.table(table)?;
-        let subjects = subject_ids(column(batch, &tp.subject)?.as_ref(), &tp.subject)?;
+        self.decrypt_columns(batch, table, &tp.subject, &tp.encrypt, purpose)
+            .await
+    }
+
+    /// Decrypt every encrypted column of `batch`, using the table name and
+    /// subject column that [`Client::encrypt`] recorded in the schema
+    /// metadata (kept in Parquet files). No policy is needed.
+    ///
+    /// The metadata only says where to look: every value is still
+    /// authenticated against its table, column and subject, so altered
+    /// metadata makes decryption fail or report rows as erased, and never
+    /// returns another value's plaintext. Same `purpose`, erased and error
+    /// rules as [`Client::decrypt`]. A batch with no encrypted columns (for
+    /// example only clear columns were read) is returned unchanged, without
+    /// using any key.
+    pub async fn decrypt_from_metadata(
+        &self,
+        batch: &RecordBatch,
+        purpose: &str,
+    ) -> Result<Decrypted, Error> {
+        if purpose.trim().is_empty() {
+            return Err(Error::PurposeRequired);
+        }
+        let schema = batch.schema();
+        let mut encrypted = Vec::new();
+        for field in schema.fields() {
+            match field.metadata().get(META_ENCRYPTION) {
+                None => {}
+                Some(v) if v == ENCRYPTION_V1 => encrypted.push(field.name().clone()),
+                Some(v) => {
+                    return Err(Error::Schema(format!(
+                        "column '{}' uses unsupported encryption '{v}'",
+                        field.name()
+                    )))
+                }
+            }
+        }
+        if encrypted.is_empty() {
+            return Ok(Decrypted {
+                batch: batch.clone(),
+                erased: BooleanArray::from(vec![false; batch.num_rows()]),
+            });
+        }
+        let meta = |key: &str| {
+            schema.metadata().get(key).cloned().ok_or_else(|| {
+                Error::Schema(format!(
+                    "the batch has encrypted columns but no '{key}' metadata (a tool may have \
+                     dropped it); decrypt with a policy and table name instead"
+                ))
+            })
+        };
+        let (table, subject) = (meta(META_TABLE)?, meta(META_SUBJECT)?);
+        self.decrypt_columns(batch, &table, &subject, &encrypted, purpose)
+            .await
+    }
+
+    /// Decrypt `names` in `batch`, bound to `table` and the subject ids in
+    /// `subject`, and write the audit entry.
+    async fn decrypt_columns(
+        &self,
+        batch: &RecordBatch,
+        table: &str,
+        subject: &str,
+        names: &[String],
+        purpose: &str,
+    ) -> Result<Decrypted, Error> {
+        let subjects = subject_ids(column(batch, subject)?.as_ref(), subject)?;
         let schema = batch.schema();
 
         let mut targets = Vec::new();
-        for name in &tp.encrypt {
+        for name in names {
             let Some((idx, field)) = schema.column_with_name(name) else {
                 return Err(Error::Schema(format!(
                     "column '{name}' is not in the batch"
@@ -278,8 +360,17 @@ impl Client {
             fields[idx] = Field::new(f.name(), kind.data_type(), true).with_metadata(metadata);
         }
 
+        let mut metadata = schema.metadata().clone();
+        if !fields
+            .iter()
+            .any(|f| f.metadata().contains_key(META_ENCRYPTION))
+        {
+            // Nothing is encrypted any more.
+            metadata.remove(META_TABLE);
+            metadata.remove(META_SUBJECT);
+        }
         let out = RecordBatch::try_new(
-            Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())),
+            Arc::new(Schema::new_with_metadata(fields, metadata)),
             columns,
         )?;
         self.audit
@@ -287,7 +378,7 @@ impl Client {
                 actor: self.actor.clone(),
                 action: Some(Action::Decrypt),
                 table: Some(table.into()),
-                columns: Some(tp.encrypt.clone()),
+                columns: Some(names.to_vec()),
                 rows: Some(batch.num_rows() as u64),
                 subjects: Some(keys.len() as u64),
                 purpose: Some(purpose.into()),

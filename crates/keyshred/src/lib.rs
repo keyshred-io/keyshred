@@ -41,7 +41,7 @@ mod policy;
 pub use audit::{Action, AuditLog, AuditRecord, LegalHold};
 pub use certificate::{ErasureCertificate, ErasureOutcome};
 pub use client::{Client, Decrypted};
-pub use columns::{ENCRYPTION_V1, META_ENCRYPTION, META_ORIGINAL_TYPE};
+pub use columns::{ENCRYPTION_V1, META_ENCRYPTION, META_ORIGINAL_TYPE, META_SUBJECT, META_TABLE};
 pub use config::ClientConfig;
 pub use policy::{looks_like_sad, Policy, TablePolicy};
 

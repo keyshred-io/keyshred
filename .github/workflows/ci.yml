@@ -46,6 +46,17 @@ jobs:
           /tmp/venv/bin/pip install --quiet cryptography==46.0.7
           /tmp/venv/bin/python -I scripts/verify_shard_vectors.py
 
+  deny:
+    # Licences, RustSec advisories, banned crates and sources (deny.toml),
+    # for every feature. New advisories can fail a run with no code change.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
+          arguments: --all-features
+
   msrv:
     # Builds and tests with the minimum supported Rust version from Cargo.toml
     # (rust-version), using the committed Cargo.lock. Keep the two in sync.
