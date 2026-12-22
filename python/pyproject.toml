@@ -15,7 +15,7 @@ dependencies = ["pyarrow>=14"]
 dynamic = ["version"]
 keywords = ["gdpr", "crypto-shredding", "encryption", "parquet", "arrow", "lakehouse", "privacy"]
 classifiers = [
-  "Development Status :: 2 - Pre-Alpha",
+  "Development Status :: 3 - Alpha",
   "Intended Audience :: Developers",
   "Programming Language :: Python :: 3",
   "Programming Language :: Rust",

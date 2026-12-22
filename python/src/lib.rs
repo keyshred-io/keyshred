@@ -17,7 +17,7 @@ use keyshred::{Client as SdkClient, Error as SdkError, Policy as SdkPolicy};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyInt, PyString};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyInt, PyString};
 use pyo3_arrow::input::AnyRecordBatch;
 use pyo3_arrow::PyTable;
 use std::sync::Arc;
@@ -224,38 +224,77 @@ impl Client {
         PyTable::try_new(out, schema)?.into_pyarrow(py)
     }
 
-    /// Decrypt the policy's columns for `table_name`. `purpose` (why plaintext
-    /// is needed) is written to the audit log. Values of forgotten subjects
+    /// Decrypt a table encrypted by `encrypt`. `purpose` (why plaintext is
+    /// needed) is required and written to the audit log. Without `policy` and
+    /// `table_name`, the table name, subject column and encrypted columns come
+    /// from the schema metadata that `encrypt` wrote (kept in Parquet files);
+    /// give both if a tool dropped that metadata. Values of forgotten subjects
     /// become null; pass `erased_column` to add a boolean column that marks
     /// those rows. Returns a `pyarrow.Table`.
-    #[pyo3(signature = (data, policy, table_name, purpose, erased_column = None))]
+    #[pyo3(signature = (data, policy = None, table_name = None, purpose = None, erased_column = None))]
     fn decrypt<'py>(
         &self,
         py: Python<'py>,
         data: AnyRecordBatch,
-        policy: &Policy,
-        table_name: &str,
-        purpose: &str,
+        policy: Option<&Policy>,
+        table_name: Option<&str>,
+        purpose: Option<&str>,
         erased_column: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let (batches, schema) = data.into_table()?.into_inner();
-        let (out, schema) = py
-            .detach(|| {
-                map_batches(batches, schema, |b| {
-                    let d = self.runtime.block_on(self.inner.decrypt(
-                        b,
-                        &policy.inner,
-                        table_name,
-                        purpose,
-                    ))?;
-                    match &erased_column {
-                        None => Ok(d.batch),
-                        Some(name) => with_column(&d.batch, name, d.erased),
-                    }
-                })
-            })
-            .map_err(to_py)?;
-        PyTable::try_new(out, schema)?.into_pyarrow(py)
+        self.decrypt_any(py, data, policy, table_name, purpose, erased_column)
+    }
+
+    /// Encrypt `data` like `encrypt` and write it to a Parquet file with
+    /// `pyarrow.parquet.write_table`; extra keyword arguments are passed to
+    /// it. The file records which table and subject column it belongs to, so
+    /// `read_table` needs no policy.
+    #[pyo3(signature = (data, path, policy, table_name, **kwargs))]
+    fn write_table<'py>(
+        &self,
+        py: Python<'py>,
+        data: AnyRecordBatch,
+        path: &Bound<'py, PyAny>,
+        policy: &Policy,
+        table_name: &str,
+        kwargs: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<()> {
+        let table = self.encrypt(py, data, policy, table_name)?;
+        py.import("pyarrow.parquet")?
+            .call_method("write_table", (table, path), kwargs)?;
+        Ok(())
+    }
+
+    /// Read a Parquet file with `pyarrow.parquet.read_table` and decrypt it
+    /// like `decrypt`. `purpose` is required and written to the audit log.
+    /// Extra keyword arguments (for example `columns` or `filesystem`) are
+    /// passed to `pyarrow.parquet.read_table`; `columns` must include the
+    /// subject column if any encrypted column is read.
+    #[pyo3(signature = (path, purpose = None, erased_column = None, policy = None, table_name = None, **kwargs))]
+    // Each argument is a parameter of the Python method.
+    #[allow(clippy::too_many_arguments)]
+    fn read_table<'py>(
+        &self,
+        py: Python<'py>,
+        path: &Bound<'py, PyAny>,
+        purpose: Option<&str>,
+        erased_column: Option<String>,
+        policy: Option<&Policy>,
+        table_name: Option<&str>,
+        kwargs: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        // Check arguments before touching the file.
+        check_decrypt_args(policy, table_name, purpose)?;
+        let table = py
+            .import("pyarrow.parquet")?
+            .call_method("read_table", (path,), kwargs)?;
+        self.decrypt_any(
+            py,
+            table.extract()?,
+            policy,
+            table_name,
+            purpose,
+            erased_column,
+        )
     }
 
     /// Erase a subject: check for a legal hold, destroy the key, write an
@@ -323,6 +362,56 @@ impl Client {
             serde_json::to_string(&entries).map_err(|e| KeyShredError::new_err(e.to_string()))?;
         py.import("json")?.call_method1("loads", (json,))
     }
+}
+
+impl Client {
+    fn decrypt_any<'py>(
+        &self,
+        py: Python<'py>,
+        data: AnyRecordBatch,
+        policy: Option<&Policy>,
+        table_name: Option<&str>,
+        purpose: Option<&str>,
+        erased_column: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let purpose = check_decrypt_args(policy, table_name, purpose)?;
+        let target = policy.map(|p| &p.inner).zip(table_name);
+        let (batches, schema) = data.into_table()?.into_inner();
+        let (out, schema) = py
+            .detach(|| {
+                map_batches(batches, schema, |b| {
+                    let d = self.runtime.block_on(async {
+                        match target {
+                            Some((policy, table)) => {
+                                self.inner.decrypt(b, policy, table, purpose).await
+                            }
+                            None => self.inner.decrypt_from_metadata(b, purpose).await,
+                        }
+                    })?;
+                    match &erased_column {
+                        None => Ok(d.batch),
+                        Some(name) => with_column(&d.batch, name, d.erased),
+                    }
+                })
+            })
+            .map_err(to_py)?;
+        PyTable::try_new(out, schema)?.into_pyarrow(py)
+    }
+}
+
+/// `policy` and `table_name` come together or not at all; `purpose` is
+/// required.
+fn check_decrypt_args<'a>(
+    policy: Option<&Policy>,
+    table_name: Option<&str>,
+    purpose: Option<&'a str>,
+) -> PyResult<&'a str> {
+    if policy.is_some() != table_name.is_some() {
+        return Err(PyValueError::new_err(
+            "give both policy and table_name, or neither to use the table's KeyShred metadata",
+        ));
+    }
+    purpose.ok_or_else(|| to_py(SdkError::PurposeRequired))
 }
 
 /// `batch` with a boolean column appended.

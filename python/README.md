@@ -33,18 +33,33 @@ table = pa.table({
     "phone": ["+44 20 7946 0000", None],
     "amount": [10.5, 20.0],
 })
-pq.write_table(ks.encrypt(table, policy, table_name="customers"), "customers.parquet")
+# Encrypt and write Parquet. The file records its table and subject column.
+ks.write_table(table, "customers.parquet", policy, table_name="customers")
+
+# A tool without keys sees ciphertext in email and phone, clear amounts.
+pq.read_table("customers.parquet").to_pylist()[0]
+# {'customer_id': 4711, 'email': b'\x01\x01...', 'phone': b'\x01\x01...', 'amount': 10.5}
+
+# A client that can obtain keys reads plaintext, stating a purpose (audited).
+ks.read_table("customers.parquet", purpose="support case 991").to_pylist()[0]
+# {'customer_id': 4711, 'email': 'ada@example.com', 'phone': '+44 20 7946 0000', 'amount': 10.5}
 
 certificate = ks.forget(4711, reason="erasure request 2026-001")
 
-back = ks.decrypt(pq.read_table("customers.parquet"), policy,
-                  table_name="customers", purpose="support case 991",
-                  erased_column="erased")
+back = ks.read_table("customers.parquet", purpose="support case 991",
+                     erased_column="erased")
 # customer 4711: email and phone are None, erased is True; amount is intact.
 ```
 
 `encrypt` and `decrypt` accept any Arrow table, record batch or stream (pyarrow,
-Polars, DuckDB) and return a `pyarrow.Table`.
+Polars, DuckDB) and return a `pyarrow.Table`. `decrypt` and `read_table` need
+no policy: they use the table name and subject column that `encrypt` stored
+in the schema metadata. If a tool dropped that metadata, pass `policy=` and
+`table_name=`. `write_table` and `read_table` pass extra keyword arguments
+(`columns`, `filters`, `filesystem`, ...) to `pyarrow.parquet`.
+
+A complete walkthrough, from a source database to an erased customer, is in
+[examples/customers](https://github.com/keyshred-io/keyshred/tree/main/examples/customers).
 
 Outside development, give the client URLs for the key store, the audit log
 and the KMS. Credentials come from each provider's usual environment variables
