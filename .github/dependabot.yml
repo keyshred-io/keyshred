@@ -7,6 +7,22 @@ updates:
     schedule:
       interval: weekly
     groups:
+      # One RustCrypto generation: these must move together (a lone sha2 or
+      # hmac bump cannot compile), majors included, in one reviewed PR.
+      # Listed first, because a dependency joins the first group it matches.
+      rustcrypto:
+        patterns:
+          - aes-gcm
+          - aead
+          - aes
+          - cipher
+          - sha2
+          - hmac
+          - digest
+          - crypto-common
+          - universal-hash
+          - ghash
+          - polyval
       cargo-minor:
         update-types: [minor, patch]
   - package-ecosystem: cargo
@@ -24,6 +40,10 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # Its ref is the Rust version to install (the MSRV, 1.95), not an
+      # action release. The MSRV changes only on purpose, in its own PR.
+      - dependency-name: dtolnay/rust-toolchain
     groups:
       actions:
         patterns: ["*"]
