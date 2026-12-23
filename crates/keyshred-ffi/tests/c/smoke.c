@@ -2,10 +2,11 @@
  * Copyright 2026 DataToGo Limited
  * SPDX-License-Identifier: Apache-2.0
  *
- * Smoke test: link libkeyshred.a from C, round-trip one value, then place,
- * list and release a legal hold on several subjects with a local development
- * client in the empty folder given as the only argument, and verify and
- * export its audit log.
+ * Smoke test: link libkeyshred.a from C and round-trip one value. Then, in
+ * the empty folder given as the only argument, with the development KMS:
+ * initialise a key store and audit log, open them as an existing
+ * deployment, place, list and release a legal hold on several subjects,
+ * and verify and export the audit log.
  * Run by scripts/ffi-smoke.sh and in CI.
  */
 #include <stdio.h>
@@ -113,8 +114,41 @@ static int bulk_holds(const char *dir) {
     const int32_t conflict[2] = {KS_HOLD_CONFLICT, KS_HOLD_CHANGED};
     int failed = 1;
 
-    if (ks_client_open_local(dir, "c-smoke", &client) != KS_OK) {
-        fprintf(stderr, "ks_client_open_local failed: %s\n", ks_last_error());
+    char keys[4096], audit_url[4096], kms[4096];
+    ks_client_config config;
+    ks_init_report report;
+
+    /* Development KMS and local folders, in the layout ks_client_open_local
+     * uses, so audit() below finds the log. */
+    if (snprintf(keys, sizeof keys, "file://%s/store", dir) >= (int)sizeof keys ||
+        snprintf(audit_url, sizeof audit_url, "file://%s/audit", dir) >= (int)sizeof audit_url ||
+        snprintf(kms, sizeof kms, "dev://%s/dev-master.key", dir) >= (int)sizeof kms)
+        return 1;
+    config.key_store = keys;
+    config.audit = audit_url;
+    config.kms = kms;
+    config.actor = "c-smoke";
+    config.cache_ttl_seconds = -1;
+    config.allow_unverified_versioning = 0;
+
+    /* Nothing exists yet: open_existing must refuse, init creates both. */
+    if (ks_client_open_existing(&config, &client) == KS_OK) {
+        fprintf(stderr, "ks_client_open_existing opened a store that does not exist\n");
+        ks_client_free(client);
+        return 1;
+    }
+    if (ks_client_init(&config, NULL, &report) != KS_OK ||
+        report.key_store_created != 1 || report.audit_created != 1 || report.shard_count == 0) {
+        fprintf(stderr, "ks_client_init failed: %s\n", ks_last_error());
+        return 1;
+    }
+    if (ks_client_init(&config, NULL, &report) != KS_OK ||
+        report.key_store_created != 0 || report.audit_created != 0) {
+        fprintf(stderr, "second ks_client_init was not a no-op: %s\n", ks_last_error());
+        return 1;
+    }
+    if (ks_client_open_existing(&config, &client) != KS_OK) {
+        fprintf(stderr, "ks_client_open_existing failed: %s\n", ks_last_error());
         return 1;
     }
     if (bulk(client, 1, subjects, N_SUBJECTS, "litigation", KS_OK, changed)) goto done;
