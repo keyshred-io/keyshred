@@ -64,6 +64,12 @@ stated purpose, and `forget` erases a subject without rewriting files.
   optional; `ks_init_report` struct) and `ks_client_open_existing`, which
   creates nothing, not even a development key, so a mistyped location
   fails instead of `ks_forget` certifying an empty store.
+- C: `ks_decrypt_from_metadata` decrypts a whole record batch from its
+  KeyShred schema metadata, without a policy. The batch crosses as an
+  Arrow C Data Interface struct array (as DuckDB, pyarrow and nanoarrow
+  export it); the input is always moved in, and erased rows are flagged in
+  a caller-allocated array. `keyshred.h` now carries the C Data Interface
+  structs behind the standard `ARROW_C_DATA_INTERFACE` guard.
 - `keyshred audit export`: JSON Lines export of the audit log (no personal
   data), verified first; `--after SEQ`, `--action`, `--output`,
   `--unverified`. Rust SDK: `keyshred::read_audit(location, verify)`.
