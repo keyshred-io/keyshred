@@ -40,6 +40,15 @@ stated purpose, and `forget` erases a subject without rewriting files.
   (`v1/holds.json`) make opening the audit log fail instead of being
   ignored.
 - `keyshred hold place | release --id <hold id>` and `hold show`.
+- **Bulk holds:** `keyshred hold place | release --from-file FILE` (or `-`
+  for standard input) applies one hold id to every subject listed, after
+  checking the whole file; conflicts and failures are reported by line
+  number with the new exit code 5, and re-running completes a partial run.
+  Two audit entries per run (`bulk_started`, `bulk_done` with counts).
+  Rust SDK: `Client::place_legal_hold_many` and `release_legal_hold_many`
+  returning a `BulkHoldReport` of `HoldOutcome`s. Python: the same method
+  names, returning a dict of counts, conflict indexes and failures. Not yet
+  in the C interface.
 - `keyshred audit export`: JSON Lines export of the audit log (no personal
   data), verified first; `--after SEQ`, `--action`, `--output`,
   `--unverified`. Rust SDK: `keyshred::read_audit(location, verify)`.
