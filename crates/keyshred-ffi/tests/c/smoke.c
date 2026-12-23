@@ -4,7 +4,8 @@
  *
  * Smoke test: link libkeyshred.a from C, round-trip one value, then place,
  * list and release a legal hold on several subjects with a local development
- * client in the empty folder given as the only argument.
+ * client in the empty folder given as the only argument, and verify and
+ * export its audit log.
  * Run by scripts/ffi-smoke.sh and in CI.
  */
 #include <stdio.h>
@@ -72,6 +73,32 @@ static int holds_contain(const ks_client *client, const char *subject, const cha
     found = strstr(holds, needle) != NULL;
     ks_string_free(holds);
     return found;
+}
+
+/* Verify the audit log of the local store in dir and check that its export
+ * records the bulk runs. Needs no client: read access to the log only. */
+static int audit(const char *dir) {
+    char url[4096], *summary = NULL, *entries = NULL, *checked = NULL;
+    int failed = 1;
+    if (snprintf(url, sizeof url, "file://%s/audit", dir) >= (int)sizeof url) return 1;
+    if (ks_audit_verify(url, &summary) != KS_OK || strstr(summary, "\"entries\":") == NULL) {
+        fprintf(stderr, "ks_audit_verify failed: %s\n", ks_last_error());
+        goto done;
+    }
+    if (ks_audit_export(url, 0, 1, &entries, &checked) != KS_OK || checked == NULL) {
+        fprintf(stderr, "ks_audit_export failed: %s\n", ks_last_error());
+        goto done;
+    }
+    if (strstr(entries, "bulk_done") == NULL || strstr(entries, "\"4712\"") != NULL) {
+        fprintf(stderr, "audit export lacks bulk entries or holds a subject id\n");
+        goto done;
+    }
+    failed = 0;
+done:
+    ks_string_free(summary);
+    ks_string_free(entries);
+    ks_string_free(checked);
+    return failed;
 }
 
 static int bulk_holds(const char *dir) {
@@ -167,7 +194,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "ks_key_id failed\n");
         return 1;
     }
-    if (bulk_holds(argv[1]) != 0) return 1;
+    if (bulk_holds(argv[1]) != 0 || audit(argv[1]) != 0) return 1;
     printf("libkeyshred %s: C smoke test passed\n", ks_version());
     return 0;
 }

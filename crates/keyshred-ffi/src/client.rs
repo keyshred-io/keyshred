@@ -696,6 +696,147 @@ pub unsafe extern "C" fn ks_legal_hold_release(
     }
 }
 
+/// Hand `text` to C as a library-owned NUL-terminated string in `*out`.
+///
+/// # Safety
+/// `out` must be non-null and writable.
+unsafe fn string_out(text: String, out: *mut *mut c_char) -> i32 {
+    match CString::new(text) {
+        // SAFETY: non-null and writable per this function's contract.
+        Ok(s) => unsafe {
+            *out = s.into_raw();
+            KS_OK
+        },
+        Err(_) => fail(Error::Internal("output contains NUL")),
+    }
+}
+
+/// An audit summary as JSON: `entries`, `head_hash` and `head_at`.
+fn summary_json(summary: &sdk::AuditSummary) -> String {
+    serde_json::json!({
+        "entries": summary.entries,
+        "head_hash": summary.head_hash,
+        "head_at": summary.head_at,
+    })
+    .to_string()
+}
+
+/// Verify the hash chain of the audit log at `location` (a NUL-terminated
+/// URL such as `s3://acme-keyshred-audit/prod` or `file:///abs/audit`). On
+/// success `*summary` holds JSON `{"entries", "head_hash", "head_at"}`;
+/// free it with `ks_string_free`. Needs read access to the audit log only:
+/// no client, key store or KMS. Fails with `KS_ERR_AUTHENTICATION_FAILED`
+/// if any entry was altered, reordered or removed, and with
+/// `KS_ERR_KEY_ACCESS` if no audit log exists there or it cannot be read.
+///
+/// # Safety
+/// `location` must be a NUL-terminated string and `summary` writable.
+#[no_mangle]
+pub unsafe extern "C" fn ks_audit_verify(
+    location: *const c_char,
+    summary: *mut *mut c_char,
+) -> i32 {
+    guarded(|| {
+        if summary.is_null() {
+            return invalid("summary is required");
+        }
+        // SAFETY: forwarded from this function's contract.
+        let location = match unsafe { c_str(location, "location") } {
+            Ok(l) => l,
+            Err(rc) => return rc,
+        };
+        let rt = match runtime() {
+            Ok(rt) => rt,
+            Err(rc) => return rc,
+        };
+        match rt.block_on(sdk::verify_audit(location)) {
+            // SAFETY: `summary` checked non-null above.
+            Ok(s) => unsafe { string_out(summary_json(&s), summary) },
+            Err(e) => fail(e),
+        }
+    })
+}
+
+/// Export the audit log at `location` as JSON Lines in `*entries`: one
+/// entry per line, oldest first, as stored (the same lines as `keyshred
+/// audit export`), only entries with `seq` greater than `after_seq` (0 for
+/// all). An empty string if there are none. Entries contain no subject ids,
+/// only pseudonymous subject hashes.
+///
+/// With `verify` non-zero the hash chain is checked first and nothing is
+/// exported unless it is intact (`KS_ERR_AUTHENTICATION_FAILED`); `summary`,
+/// if not null, then receives the same JSON as `ks_audit_verify`. With
+/// `verify` zero the entries are returned as stored, to investigate a
+/// damaged log, and `*summary` is set to null. Free both strings with
+/// `ks_string_free`. Needs read access to the audit log only.
+///
+/// # Safety
+/// `location` must be a NUL-terminated string, `entries` writable, and
+/// `summary` null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn ks_audit_export(
+    location: *const c_char,
+    after_seq: u64,
+    verify: i32,
+    entries: *mut *mut c_char,
+    summary: *mut *mut c_char,
+) -> i32 {
+    guarded(|| {
+        if entries.is_null() {
+            return invalid("entries is required");
+        }
+        // SAFETY: forwarded from this function's contract.
+        let location = match unsafe { c_str(location, "location") } {
+            Ok(l) => l,
+            Err(rc) => return rc,
+        };
+        let rt = match runtime() {
+            Ok(rt) => rt,
+            Err(rc) => return rc,
+        };
+        let (records, checked) = match rt.block_on(sdk::read_audit(location, verify != 0)) {
+            Ok(r) => r,
+            Err(e) => return fail(e),
+        };
+        let mut lines = String::new();
+        for record in records.iter().filter(|r| r.seq > after_seq) {
+            match serde_json::to_string(record) {
+                Ok(line) => {
+                    lines.push_str(&line);
+                    lines.push('\n');
+                }
+                Err(_) => return fail(Error::Internal("audit entry serialisation")),
+            }
+        }
+        let summary_text = checked.as_ref().map(summary_json);
+        // SAFETY: `entries` checked non-null above.
+        let rc = unsafe { string_out(lines, entries) };
+        if rc != KS_OK || summary.is_null() {
+            return rc;
+        }
+        match summary_text {
+            Some(text) => {
+                // SAFETY: `summary` checked non-null just above.
+                let rc = unsafe { string_out(text, summary) };
+                if rc != KS_OK {
+                    // Do not hand back half a result.
+                    // SAFETY: `*entries` was set by string_out above.
+                    unsafe {
+                        ks_string_free(*entries);
+                        *entries = std::ptr::null_mut();
+                    }
+                }
+                rc
+            }
+            // SAFETY: `summary` checked non-null just above.
+            None => unsafe {
+                *summary = std::ptr::null_mut();
+                KS_OK
+            },
+        }
+    })
+}
+
 /// A subject's legal holds as NUL-terminated JSON in `*holds`: an array
 /// sorted by hold id, each element an object with `hold_id`, `reason`,
 /// `actor` and `placed_at` (RFC 3339, UTC); `[]` if the subject has none.
@@ -737,17 +878,10 @@ pub unsafe extern "C" fn ks_legal_holds(
                 })
             })
             .collect();
-        let text = match serde_json::to_string(&json) {
-            Ok(t) => t,
-            Err(_) => return fail(Error::Internal("hold list serialisation")),
-        };
-        match CString::new(text) {
+        match serde_json::to_string(&json) {
             // SAFETY: `holds` checked non-null above.
-            Ok(s) => unsafe {
-                *holds = s.into_raw();
-                KS_OK
-            },
-            Err(_) => fail(Error::Internal("hold list contains NUL")),
+            Ok(text) => unsafe { string_out(text, holds) },
+            Err(_) => fail(Error::Internal("hold list serialisation")),
         }
     })
 }
@@ -948,7 +1082,7 @@ mod tests {
 
     struct Fixture {
         client: *mut KsClient,
-        _dir: tempfile::TempDir,
+        dir: tempfile::TempDir,
     }
 
     impl Drop for Fixture {
@@ -966,7 +1100,7 @@ mod tests {
             unsafe { ks_client_open_local(path.as_ptr(), actor.as_ptr(), &mut client) },
             KS_OK
         );
-        Fixture { client, _dir: dir }
+        Fixture { client, dir }
     }
 
     fn encrypt(
@@ -1236,6 +1370,133 @@ mod tests {
             )
         };
         assert_eq!(rc, KS_ERR_INVALID_ARGUMENT);
+    }
+
+    fn take(s: *mut c_char) -> Option<String> {
+        if s.is_null() {
+            return None;
+        }
+        let text = unsafe { CStr::from_ptr(s) }.to_str().unwrap().to_owned();
+        unsafe { ks_string_free(s) };
+        Some(text)
+    }
+
+    #[test]
+    fn audit_verify_and_export() {
+        let f = open();
+        // Two hold entries and a forget give a log of at least three entries.
+        let call = |id: &[u8]| {
+            let (r, mut changed) = (b"litigation", 0);
+            let rc = unsafe {
+                ks_legal_hold_place(
+                    f.client,
+                    b"7".as_ptr(),
+                    1,
+                    id.as_ptr(),
+                    id.len(),
+                    r.as_ptr(),
+                    r.len(),
+                    &mut changed,
+                )
+            };
+            assert_eq!(rc, KS_OK);
+        };
+        call(b"L-1");
+        call(b"L-2");
+        let audit_dir = f.dir.path().join("audit");
+        let url = CString::new(format!("file://{}", audit_dir.display())).unwrap();
+
+        let mut summary = ptr::null_mut();
+        assert_eq!(
+            unsafe { ks_audit_verify(url.as_ptr(), &mut summary) },
+            KS_OK,
+            "{}",
+            last_error()
+        );
+        let s: serde_json::Value = serde_json::from_str(&take(summary).unwrap()).unwrap();
+        let n = s["entries"].as_u64().unwrap();
+        assert!(n >= 2, "{s}");
+        assert!(s["head_hash"].is_string() && s["head_at"].is_string());
+
+        let export = |after: u64, verify: i32| {
+            let (mut entries, mut summary) = (ptr::null_mut(), ptr::null_mut());
+            let rc =
+                unsafe { ks_audit_export(url.as_ptr(), after, verify, &mut entries, &mut summary) };
+            (rc, take(entries), take(summary))
+        };
+        let (rc, lines, sum) = export(0, 1);
+        assert_eq!(rc, KS_OK, "{}", last_error());
+        let lines = lines.unwrap();
+        assert_eq!(lines.lines().count() as u64, n);
+        assert!(lines.ends_with('\n'));
+        assert!(
+            !lines.contains("\"7\""),
+            "export must not hold the subject id"
+        );
+        let last: serde_json::Value = serde_json::from_str(lines.lines().last().unwrap()).unwrap();
+        assert_eq!(last["seq"].as_u64(), Some(n));
+        assert_eq!(last["hold_ids"], serde_json::json!(["L-2"]));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&sum.unwrap()).unwrap(),
+            s
+        );
+        // after_seq skips older entries; past the end gives an empty export.
+        assert_eq!(export(n - 1, 1).1.unwrap().lines().count(), 1);
+        assert_eq!(export(n, 1).1.unwrap(), "");
+        // Unverified: no summary. A null summary pointer is accepted.
+        let (rc, _, sum) = export(0, 0);
+        assert_eq!((rc, sum), (KS_OK, None));
+        let mut entries = ptr::null_mut();
+        assert_eq!(
+            unsafe { ks_audit_export(url.as_ptr(), 0, 1, &mut entries, ptr::null_mut()) },
+            KS_OK
+        );
+        assert_eq!(take(entries).unwrap().lines().count() as u64, n);
+
+        // Alter the first entry: verify and verified export fail, the
+        // unverified export still reads it.
+        let log = audit_dir.join("v1").join("log");
+        let mut files: Vec<_> = std::fs::read_dir(&log)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        files.sort();
+        let text = std::fs::read_to_string(&files[0]).unwrap();
+        let altered = text.replacen("ffi-test", "ffi-tesT", 1);
+        assert_ne!(text, altered);
+        std::fs::write(&files[0], altered).unwrap();
+        let mut summary = ptr::null_mut();
+        assert_eq!(
+            unsafe { ks_audit_verify(url.as_ptr(), &mut summary) },
+            KS_ERR_AUTHENTICATION_FAILED
+        );
+        assert!(summary.is_null());
+        let (rc, lines, _) = export(0, 1);
+        assert_eq!((rc, lines), (KS_ERR_AUTHENTICATION_FAILED, None));
+        let (rc, lines, _) = export(0, 0);
+        assert_eq!(rc, KS_OK);
+        assert_eq!(lines.unwrap().lines().count() as u64, n);
+
+        // No log at the location; missing arguments.
+        let empty = tempfile::tempdir().unwrap();
+        let none = CString::new(format!("file://{}", empty.path().display())).unwrap();
+        assert_eq!(
+            unsafe { ks_audit_verify(none.as_ptr(), &mut summary) },
+            KS_ERR_KEY_ACCESS
+        );
+        assert!(last_error().contains("no audit log"), "{}", last_error());
+        assert_eq!(
+            unsafe { ks_audit_verify(ptr::null(), &mut summary) },
+            KS_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            unsafe { ks_audit_verify(url.as_ptr(), ptr::null_mut()) },
+            KS_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            unsafe { ks_audit_export(url.as_ptr(), 0, 1, ptr::null_mut(), ptr::null_mut()) },
+            KS_ERR_INVALID_ARGUMENT
+        );
     }
 
     #[test]

@@ -7,7 +7,7 @@
  * caller owns; SDK results (ks_result, certificates) are owned by the library
  * and freed with the matching *_free function. Strings are passed as
  * (pointer, length) and need not be NUL-terminated, except in
- * ks_client_config and ks_client_open_local.
+ * ks_client_config, ks_client_open_local and the audit locations.
  */
 #ifndef KEYSHRED_H
 #define KEYSHRED_H
@@ -166,6 +166,32 @@ int32_t ks_legal_hold_release(const ks_client *client,
 int32_t ks_legal_holds(const ks_client *client,
                        const uint8_t *subject_id, size_t subject_id_len,
                        char **holds);
+
+/* ------------------------------------------------------------------------
+ * Audit log: read access to the audit log only, no client, key store or KMS,
+ * so an auditor can check it without any key access. location is a
+ * NUL-terminated URL (s3://, gs://, az://, file:///abs). Each call starts
+ * and stops its own runtime. Entries contain no subject ids, only
+ * pseudonymous subject hashes.
+ * ---------------------------------------------------------------------- */
+
+/* Verify the audit log's hash chain. *summary receives JSON
+ * {"entries", "head_hash", "head_at"}: record head_hash elsewhere to detect
+ * a later truncation. Free it with ks_string_free. Fails with
+ * KS_ERR_AUTHENTICATION_FAILED if any entry was altered, reordered or
+ * removed, and KS_ERR_KEY_ACCESS if no audit log exists there. */
+int32_t ks_audit_verify(const char *location, char **summary);
+
+/* Export the audit log as JSON Lines in *entries: one entry per line, oldest
+ * first, as stored (the lines `keyshred audit export` writes), only entries
+ * with seq > after_seq (0 for all); "" if none. With verify non-zero the
+ * hash chain is checked first and nothing is exported unless it is intact;
+ * summary, if not NULL, receives the ks_audit_verify JSON. With verify 0
+ * entries are returned as stored (to investigate a damaged log) and
+ * *summary is set to NULL. Free both with ks_string_free. The whole export
+ * is held in memory: use after_seq to export a large log in steps. */
+int32_t ks_audit_export(const char *location, uint64_t after_seq, int32_t verify,
+                        char **entries, char **summary);
 
 /* Per-subject outcomes of the bulk legal-hold functions. */
 #define KS_HOLD_CHANGED 0     /* placed, or released */

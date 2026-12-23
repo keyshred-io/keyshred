@@ -54,6 +54,11 @@ stated purpose, and `forget` erases a subject without rewriting files.
   (11) when some subjects conflict or failed.
 - C: `ks_legal_holds` lists a subject's holds as JSON (free with
   `ks_string_free`), with the same fields as the Python dicts.
+- C: `ks_audit_verify(location, &summary)` and `ks_audit_export(location,
+  after_seq, verify, &entries, &summary)`, with read access to the audit
+  log only (no client handle). The export is JSON Lines, the same lines
+  as `keyshred audit export`; a broken hash chain gives
+  `KS_ERR_AUTHENTICATION_FAILED`.
 - `keyshred audit export`: JSON Lines export of the audit log (no personal
   data), verified first; `--after SEQ`, `--action`, `--output`,
   `--unverified`. Rust SDK: `keyshred::read_audit(location, verify)`.
