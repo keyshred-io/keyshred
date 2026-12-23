@@ -29,9 +29,9 @@ keyshred-store = { path = "crates/keyshred-store", version = "0.1.0" }
 keyshred = { path = "crates/keyshred", version = "0.1.0" }
 
 # External crates.
-aes-gcm = "0.10"
+aes-gcm = "0.11"
 # SHA-256 for the shard index (RustCrypto, same family as aes-gcm).
-sha2 = "0.10"
+sha2 = "0.11"
 # Object-safe async traits for the key store and KMS (no crypto; object_store
 # and the cloud SDKs use it too).
 async-trait = "0.1"
@@ -40,7 +40,7 @@ arrow-array = "60"
 arrow-schema = "60"
 # HMAC-SHA256 for pseudonymous subject hashes in audit, holds and certificates
 # (RustCrypto; 0.12 matches sha2 0.10).
-hmac = "0.12"
+hmac = "0.13"
 # YAML policy files (pure Rust, maintained; serde_yaml is deprecated).
 serde-saphyr = "3"
 # Python bindings (python/): PyO3, and pyo3-arrow for the Arrow PyCapsule
@@ -61,7 +61,7 @@ tempfile = "3"
 proptest = { version = "1", default-features = false, features = ["std"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 zeroize = { version = "1", features = ["derive"] }
-thiserror = "1"
+thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 hex = "0.4"
