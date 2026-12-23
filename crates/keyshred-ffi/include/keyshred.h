@@ -92,8 +92,31 @@ typedef struct {
  * the next KeyShred call on the same thread. */
 const char *ks_last_error(void);
 
-/* Open a client from URLs. Free with ks_client_free. */
+/* Open a client from URLs, creating the key store and audit log if they do
+ * not exist. Free with ks_client_free. For forget and other operations on
+ * an existing deployment, prefer ks_client_open_existing. */
 int32_t ks_client_open(const ks_client_config *config, ks_client **out);
+
+/* Open a client whose key store and audit log must already exist. Nothing
+ * is created, not even a development key file, so a mistyped location fails
+ * (KS_ERR_CONFIG for a missing development key, KS_ERR_KEY_ACCESS for a
+ * missing store) instead of starting an empty store, where ks_forget would
+ * certify that no key was found. Free with ks_client_free. */
+int32_t ks_client_open_existing(const ks_client_config *config, ks_client **out);
+
+typedef struct {
+    int32_t key_store_created;   /* 1: created now, 0: already existed */
+    int32_t audit_created;       /* 1: created now, 0: already existed */
+    uint32_t shard_count;        /* fixed when the key store was created */
+} ks_init_report;
+
+/* Create the key store and audit log where they do not exist and check the
+ * storage (key-store versioning must be off, also for an existing store)
+ * and the KMS, as `keyshred init` does. Safe to run again. report, if not
+ * NULL, receives what was found; out, if not NULL, receives a client to
+ * free with ks_client_free (pass NULL to only initialise). */
+int32_t ks_client_init(const ks_client_config *config, ks_client **out,
+                       ks_init_report *report);
 
 /* Open a local development client in dir (key store, audit log and an
  * unencrypted development master key). Development only. */

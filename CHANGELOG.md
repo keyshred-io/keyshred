@@ -59,6 +59,11 @@ stated purpose, and `forget` erases a subject without rewriting files.
   log only (no client handle). The export is JSON Lines, the same lines
   as `keyshred audit export`; a broken hash chain gives
   `KS_ERR_AUTHENTICATION_FAILED`.
+- C: `ks_client_init(config, &client, &report)` (creates missing stores and
+  checks versioning and the KMS, safe to repeat; both out-pointers
+  optional; `ks_init_report` struct) and `ks_client_open_existing`, which
+  creates nothing, not even a development key, so a mistyped location
+  fails instead of `ks_forget` certifying an empty store.
 - `keyshred audit export`: JSON Lines export of the audit log (no personal
   data), verified first; `--after SEQ`, `--action`, `--output`,
   `--unverified`. Rust SDK: `keyshred::read_audit(location, verify)`.

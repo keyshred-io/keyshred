@@ -244,6 +244,34 @@ fn collect(array: &dyn Array, erased: Vec<u8>) -> Result<KsResult, Error> {
     })
 }
 
+/// Read a `KsClientConfig` into the SDK's configuration.
+///
+/// # Safety
+/// `config` must be null or point to a valid `KsClientConfig` whose strings
+/// are null or NUL-terminated.
+unsafe fn client_config(config: *const KsClientConfig) -> Result<ClientConfig, i32> {
+    if config.is_null() {
+        return Err(invalid("config is required"));
+    }
+    // SAFETY: non-null and valid per the contract.
+    let c = unsafe { &*config };
+    // SAFETY: the strings are NUL-terminated per the contract.
+    let (key_store, audit, kms, actor) = unsafe {
+        (
+            c_str(c.key_store, "key_store")?,
+            c_str(c.audit, "audit")?,
+            c_str(c.kms, "kms")?,
+            c_str(c.actor, "actor")?,
+        )
+    };
+    let mut cfg = ClientConfig::new(key_store, audit, kms, actor);
+    if c.cache_ttl_seconds >= 0 {
+        cfg.cache_ttl = Duration::from_secs(c.cache_ttl_seconds as u64);
+    }
+    cfg.allow_unverified_versioning = c.allow_unverified_versioning != 0;
+    Ok(cfg)
+}
+
 /// Open a client from URLs (see the SDK's `ClientConfig`). On success
 /// `*out` holds a handle to free with `ks_client_free`.
 ///
@@ -255,31 +283,14 @@ pub unsafe extern "C" fn ks_client_open(
     out: *mut *mut KsClient,
 ) -> i32 {
     guarded(|| {
-        if config.is_null() || out.is_null() {
-            return invalid("config and out are required");
+        if out.is_null() {
+            return invalid("out is required");
         }
-        // SAFETY: non-null and valid per the contract.
-        let c = unsafe { &*config };
-        // SAFETY: the strings are NUL-terminated per the contract.
-        let parsed = unsafe {
-            (|| {
-                Ok::<_, i32>((
-                    c_str(c.key_store, "key_store")?,
-                    c_str(c.audit, "audit")?,
-                    c_str(c.kms, "kms")?,
-                    c_str(c.actor, "actor")?,
-                ))
-            })()
-        };
-        let (key_store, audit, kms, actor) = match parsed {
-            Ok(v) => v,
+        // SAFETY: forwarded from this function's contract.
+        let cfg = match unsafe { client_config(config) } {
+            Ok(c) => c,
             Err(rc) => return rc,
         };
-        let mut cfg = ClientConfig::new(key_store, audit, kms, actor);
-        if c.cache_ttl_seconds >= 0 {
-            cfg.cache_ttl = Duration::from_secs(c.cache_ttl_seconds as u64);
-        }
-        cfg.allow_unverified_versioning = c.allow_unverified_versioning != 0;
         let runtime = match runtime() {
             Ok(r) => r,
             Err(rc) => return rc,
@@ -288,6 +299,99 @@ pub unsafe extern "C" fn ks_client_open(
             Ok(client) => store_out(KsClient { client, runtime }, out),
             Err(e) => fail(e),
         }
+    })
+}
+
+/// Open a client whose key store and audit log must already exist (made by
+/// `ks_client_init` or `keyshred init`). Nothing is created, not even a
+/// development key file, so a mistyped location fails instead of starting
+/// an empty store: use this for `ks_forget`, where an empty store would
+/// certify that no key was found. On success `*out` holds a handle to free
+/// with `ks_client_free`.
+///
+/// # Safety
+/// `config` must point to a valid `KsClientConfig` and `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn ks_client_open_existing(
+    config: *const KsClientConfig,
+    out: *mut *mut KsClient,
+) -> i32 {
+    guarded(|| {
+        if out.is_null() {
+            return invalid("out is required");
+        }
+        // SAFETY: forwarded from this function's contract.
+        let cfg = match unsafe { client_config(config) } {
+            Ok(c) => c,
+            Err(rc) => return rc,
+        };
+        let runtime = match runtime() {
+            Ok(r) => r,
+            Err(rc) => return rc,
+        };
+        match runtime.block_on(Client::open_existing(cfg)) {
+            Ok(client) => store_out(KsClient { client, runtime }, out),
+            Err(e) => fail(e),
+        }
+    })
+}
+
+/// What `ks_client_init` found and did.
+#[repr(C)]
+pub struct KsInitReport {
+    /// 1 if the key store was created now, 0 if it already existed.
+    pub key_store_created: i32,
+    /// 1 if the audit log was created now, 0 if it already existed.
+    pub audit_created: i32,
+    /// Number of shards in the key store (fixed when it was created).
+    pub shard_count: u32,
+}
+
+/// Create the key store and audit log where they do not exist, check the key
+/// store's storage (versioning must be off, also for an existing store) and
+/// the KMS. Safe to run again. `*report`, if not null, receives what was
+/// found; `*out`, if not null, receives a client handle to free with
+/// `ks_client_free` (pass null to only initialise).
+///
+/// # Safety
+/// `config` must point to a valid `KsClientConfig`; `out` and `report` must
+/// each be null or writable.
+#[no_mangle]
+pub unsafe extern "C" fn ks_client_init(
+    config: *const KsClientConfig,
+    out: *mut *mut KsClient,
+    report: *mut KsInitReport,
+) -> i32 {
+    guarded(|| {
+        // SAFETY: forwarded from this function's contract.
+        let cfg = match unsafe { client_config(config) } {
+            Ok(c) => c,
+            Err(rc) => return rc,
+        };
+        let runtime = match runtime() {
+            Ok(r) => r,
+            Err(rc) => return rc,
+        };
+        let (client, found) = match runtime.block_on(Client::init(cfg)) {
+            Ok(v) => v,
+            Err(e) => return fail(e),
+        };
+        if !report.is_null() {
+            // SAFETY: non-null and writable per the contract.
+            unsafe {
+                *report = KsInitReport {
+                    key_store_created: i32::from(found.key_store_created),
+                    audit_created: i32::from(found.audit_created),
+                    shard_count: found.shard_count,
+                };
+            }
+        }
+        if out.is_null() {
+            // Close the client before its runtime (field order in KsClient).
+            drop(client);
+            return KS_OK;
+        }
+        store_out(KsClient { client, runtime }, out)
     })
 }
 
@@ -1495,6 +1599,117 @@ mod tests {
         );
         assert_eq!(
             unsafe { ks_audit_export(url.as_ptr(), 0, 1, ptr::null_mut(), ptr::null_mut()) },
+            KS_ERR_INVALID_ARGUMENT
+        );
+    }
+
+    #[test]
+    fn init_and_open_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let url =
+            |name: &str| CString::new(format!("file://{}/{name}", dir.path().display())).unwrap();
+        let (keys, audit) = (url("keys"), url("audit"));
+        let kms = CString::new(format!("dev://{}/dev-master.key", dir.path().display())).unwrap();
+        let actor = CString::new("ffi-test").unwrap();
+        let config = KsClientConfig {
+            key_store: keys.as_ptr(),
+            audit: audit.as_ptr(),
+            kms: kms.as_ptr(),
+            actor: actor.as_ptr(),
+            cache_ttl_seconds: -1,
+            allow_unverified_versioning: 0,
+        };
+        let mut client = ptr::null_mut();
+
+        // Nothing there yet: open_existing creates nothing, not even the key.
+        assert_eq!(
+            unsafe { ks_client_open_existing(&config, &mut client) },
+            KS_ERR_CONFIG
+        );
+        assert!(client.is_null());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        // init without a client handle creates both stores.
+        let mut report = KsInitReport {
+            key_store_created: -1,
+            audit_created: -1,
+            shard_count: 0,
+        };
+        assert_eq!(
+            unsafe { ks_client_init(&config, ptr::null_mut(), &mut report) },
+            KS_OK,
+            "{}",
+            last_error()
+        );
+        assert_eq!(
+            (
+                report.key_store_created,
+                report.audit_created,
+                report.shard_count
+            ),
+            (1, 1, 4096)
+        );
+        // Again, with a client and no report: nothing new.
+        assert_eq!(
+            unsafe { ks_client_init(&config, &mut client, ptr::null_mut()) },
+            KS_OK
+        );
+        assert!(!client.is_null());
+        unsafe { ks_client_free(client) };
+        assert_eq!(
+            unsafe { ks_client_init(&config, ptr::null_mut(), &mut report) },
+            KS_OK
+        );
+        assert_eq!((report.key_store_created, report.audit_created), (0, 0));
+
+        // Now open_existing works, and the client can place a hold.
+        let mut client = ptr::null_mut();
+        assert_eq!(
+            unsafe { ks_client_open_existing(&config, &mut client) },
+            KS_OK,
+            "{}",
+            last_error()
+        );
+        let (h, r, mut changed) = (b"L-1", b"litigation", 0);
+        let rc = unsafe {
+            ks_legal_hold_place(
+                client,
+                b"9".as_ptr(),
+                1,
+                h.as_ptr(),
+                3,
+                r.as_ptr(),
+                r.len(),
+                &mut changed,
+            )
+        };
+        assert_eq!((rc, changed), (KS_OK, 1));
+        unsafe { ks_client_free(client) };
+
+        // The key exists but the key store does not: no store is started.
+        let other = url("elsewhere");
+        let moved = KsClientConfig {
+            key_store: other.as_ptr(),
+            ..config
+        };
+        let mut client = ptr::null_mut();
+        assert_eq!(
+            unsafe { ks_client_open_existing(&moved, &mut client) },
+            KS_ERR_KEY_ACCESS
+        );
+        assert!(!dir.path().join("elsewhere").join("v1").exists());
+
+        // Missing arguments.
+        assert_eq!(
+            unsafe { ks_client_open_existing(ptr::null(), &mut client) },
+            KS_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            unsafe { ks_client_open_existing(&config, ptr::null_mut()) },
+            KS_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            unsafe { ks_client_init(ptr::null(), ptr::null_mut(), ptr::null_mut()) },
             KS_ERR_INVALID_ARGUMENT
         );
     }
