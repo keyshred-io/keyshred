@@ -82,7 +82,7 @@ pub fn seal_with_nonce(
     let cipher = Aes256Gcm::new_from_slice(key.as_bytes()).expect("secret key is 32 bytes");
     let sealed = cipher
         .encrypt(
-            Nonce::from_slice(nonce),
+            &Nonce::from(*nonce),
             Payload {
                 msg: plaintext,
                 aad,
@@ -102,9 +102,10 @@ pub fn open(key: &SecretKey, aad: &[u8], sealed: &[u8]) -> Result<Zeroizing<Vec<
         return Err(SealError::AuthenticationFailed);
     }
     let (nonce, body) = sealed.split_at(NONCE_LEN);
+    let nonce = Nonce::try_from(nonce).map_err(|_| SealError::AuthenticationFailed)?;
     let cipher = Aes256Gcm::new_from_slice(key.as_bytes()).expect("secret key is 32 bytes");
     cipher
-        .decrypt(Nonce::from_slice(nonce), Payload { msg: body, aad })
+        .decrypt(&nonce, Payload { msg: body, aad })
         .map(Zeroizing::new)
         .map_err(|_| SealError::AuthenticationFailed)
 }
