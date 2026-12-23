@@ -132,7 +132,7 @@ void ks_result_free(ks_result *result);
 
 /* Forget a subject: check legal holds, destroy the key, write the audit
  * entry. *certificate receives the erasure certificate as JSON; free it with
- * ks_string_free. Fails with KS_ERR_LEGAL_HOLD while a hold is active. */
+ * ks_string_free. Fails with KS_ERR_LEGAL_HOLD while any hold is active. */
 int32_t ks_forget(const ks_client *client,
                   const uint8_t *subject_id, size_t subject_id_len,
                   const uint8_t *reason, size_t reason_len,
@@ -141,13 +141,20 @@ int32_t ks_forget(const ks_client *client,
 /* Free a string returned by the library. NULL is ignored. */
 void ks_string_free(char *s);
 
-/* Place or release a legal hold. *changed is 0 if nothing changed. */
+/* Place or release legal hold hold_id (UTF-8, the legal matter's reference,
+ * for example "L-17") on a subject. A subject can have several holds;
+ * ks_forget fails while any remains, and each is released separately.
+ * *changed is 0 if nothing changed. Placing an existing hold id with a
+ * different reason fails with KS_ERR_LEGAL_HOLD. Hold ids and reasons are
+ * logged in the clear: never put personal data in them. */
 int32_t ks_legal_hold_place(const ks_client *client,
                             const uint8_t *subject_id, size_t subject_id_len,
+                            const uint8_t *hold_id, size_t hold_id_len,
                             const uint8_t *reason, size_t reason_len,
                             int32_t *changed);
 int32_t ks_legal_hold_release(const ks_client *client,
                               const uint8_t *subject_id, size_t subject_id_len,
+                              const uint8_t *hold_id, size_t hold_id_len,
                               const uint8_t *reason, size_t reason_len,
                               int32_t *changed);
 

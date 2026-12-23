@@ -206,28 +206,198 @@ async fn forget_turns_values_into_erased_nulls() {
 }
 
 #[tokio::test]
-async fn legal_hold_blocks_forget() {
+async fn several_holds_block_forget_until_all_are_released() {
     let dir = tempfile::tempdir().unwrap();
     let ks = client(dir.path()).await;
     ks.encrypt(&batch(), &policy(), "customers").await.unwrap();
 
     assert!(ks
-        .place_legal_hold(b"4711", "litigation hold L-17")
+        .place_legal_hold(b"4711", "R-3", "regulator inquiry")
         .await
         .unwrap());
+    assert!(ks
+        .place_legal_hold(b"4711", "L-17", "litigation")
+        .await
+        .unwrap());
+    // Same id and reason: nothing changes. Different reason: conflict.
     assert!(!ks
-        .place_legal_hold(b"4711", "litigation hold L-17")
+        .place_legal_hold(b"4711", "L-17", "litigation")
         .await
         .unwrap());
     assert!(matches!(
-        ks.forget(b"4711", "erasure request").await,
-        Err(Error::OnLegalHold)
+        ks.place_legal_hold(b"4711", "L-17", "another reason").await,
+        Err(Error::HoldConflict { hold_id }) if hold_id == "L-17"
     ));
-    assert!(ks.release_legal_hold(b"4711", "case closed").await.unwrap());
+    let holds = ks.legal_holds(b"4711").await.unwrap();
+    let ids: Vec<&str> = holds.iter().map(|h| h.hold_id.as_str()).collect();
+    assert_eq!(ids, ["L-17", "R-3"], "sorted by hold id");
+    assert_eq!(holds[0].reason, "litigation");
+    assert_eq!(holds[0].actor, "test-suite");
+    assert!(ks.legal_holds(b"4712").await.unwrap().is_empty());
+
+    match ks.forget(b"4711", "erasure request").await {
+        Err(Error::OnLegalHold { hold_ids }) => assert_eq!(hold_ids, ["L-17", "R-3"]),
+        other => panic!(
+            "expected a hold refusal, got {:?}",
+            other.map(|c| c.outcome)
+        ),
+    }
+    let refused = ks.audit().entries().await.unwrap().pop().unwrap();
+    assert_eq!(refused.action, Action::ForgetRefused);
+    assert_eq!(refused.hold_ids.unwrap(), ["L-17", "R-3"]);
+
+    // Releasing one matter leaves the other in force.
+    let released = ks
+        .release_legal_hold(b"4711", "L-17", "case closed")
+        .await
+        .unwrap();
+    assert_eq!(released.unwrap().reason, "litigation");
+    assert!(ks
+        .release_legal_hold(b"4711", "L-17", "again")
+        .await
+        .unwrap()
+        .is_none());
+    assert!(matches!(
+        ks.forget(b"4711", "erasure request").await,
+        Err(Error::OnLegalHold { hold_ids }) if hold_ids == ["R-3"]
+    ));
+    assert!(ks
+        .release_legal_hold(b"4711", "R-3", "closed")
+        .await
+        .unwrap()
+        .is_some());
+    assert!(ks.legal_holds(b"4711").await.unwrap().is_empty());
     assert_eq!(
         ks.forget(b"4711", "erasure request").await.unwrap().outcome,
         ErasureOutcome::KeyDestroyed
     );
+
+    let entries = ks.audit().entries().await.unwrap();
+    let placed: Vec<_> = entries
+        .iter()
+        .filter(|e| e.action == Action::HoldPlaced)
+        .collect();
+    assert_eq!(
+        placed.len(),
+        2,
+        "re-placing an identical hold is not logged"
+    );
+    assert_eq!(
+        placed[0].hold_ids.as_deref(),
+        Some(&["R-3".to_string()][..])
+    );
+    // Entries without holds do not gain the field (old hashes stay valid).
+    let encrypt = serde_json::to_string(&entries[0]).unwrap();
+    assert!(!encrypt.contains("hold_ids"));
+    assert_eq!(ks.audit().verify().await.unwrap(), entries.len() as u64);
+}
+
+#[tokio::test]
+async fn hold_ids_and_limits_are_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let ks = client(dir.path()).await;
+    let long = "x".repeat(129);
+    for bad in ["", " L-17", "L-17 ", "L\n17", long.as_str()] {
+        assert!(
+            matches!(
+                ks.place_legal_hold(b"1", bad, "r").await,
+                Err(Error::InvalidHold(_))
+            ),
+            "{bad:?}"
+        );
+    }
+    assert!(matches!(
+        ks.place_legal_hold(b"1", "L-1", " ").await,
+        Err(Error::ReasonRequired)
+    ));
+    assert!(matches!(
+        ks.place_legal_hold(b"1", "L-1", &"r".repeat(1025)).await,
+        Err(Error::InvalidHold(_))
+    ));
+    assert!(ks
+        .place_legal_hold(b"1", "ICO-2026/0042 (Ü)", "inquiry")
+        .await
+        .unwrap());
+    for i in 1..keyshred::MAX_HOLDS_PER_SUBJECT {
+        ks.place_legal_hold(b"2", &format!("H-{i:03}"), "matter")
+            .await
+            .unwrap();
+    }
+    ks.place_legal_hold(b"2", "H-last", "matter").await.unwrap();
+    assert!(matches!(
+        ks.place_legal_hold(b"2", "H-too-many", "matter").await,
+        Err(Error::InvalidHold(_))
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_holds_on_one_subject_are_all_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let ks = Arc::new(client(dir.path()).await);
+    let tasks: Vec<_> = (0..12)
+        .map(|i| {
+            let ks = ks.clone();
+            tokio::spawn(async move {
+                ks.place_legal_hold(b"4711", &format!("M-{i:02}"), "matter")
+                    .await
+                    .unwrap()
+            })
+        })
+        .collect();
+    for t in tasks {
+        assert!(t.await.unwrap());
+    }
+    assert_eq!(ks.legal_holds(b"4711").await.unwrap().len(), 12);
+}
+
+#[tokio::test]
+async fn unreadable_holds_never_allow_erasure() {
+    let dir = tempfile::tempdir().unwrap();
+    let ks = client(dir.path()).await;
+    ks.encrypt(&batch(), &policy(), "customers").await.unwrap();
+    let hash = ks.audit().subject_hash(b"4711");
+    let path = dir.path().join(format!("audit/v1/holds/{hash}.json"));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    for body in [
+        "not json",
+        r#"{"format":"keyshred-holds","version":2,"holds":{}}"#,
+        r#"{"format":"keyshred-holds","version":1,"holds":{},"extra":1}"#,
+    ] {
+        std::fs::write(&path, body).unwrap();
+        assert!(
+            ks.forget(b"4711", "erasure request").await.is_err(),
+            "{body}"
+        );
+    }
+    let read = ks
+        .decrypt(
+            &ks.encrypt(&batch(), &policy(), "customers").await.unwrap(),
+            &policy(),
+            "customers",
+            "check",
+        )
+        .await
+        .unwrap();
+    assert_eq!(read.erased.true_count(), 0, "the key was not destroyed");
+}
+
+#[tokio::test]
+async fn pre_release_hold_file_is_refused_not_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(client(dir.path()).await);
+    let legacy = dir.path().join("audit/v1/holds.json");
+    std::fs::write(
+        &legacy,
+        r#"{"version":1,"holds":{"ab12":{"reason":"r","actor":"a","placed_at":"t"}}}"#,
+    )
+    .unwrap();
+    match Client::local(dir.path(), "test-suite").await {
+        Err(Error::Audit(msg)) => assert!(msg.contains("pre-release"), "{msg}"),
+        Err(e) => panic!("unexpected error: {e}"),
+        Ok(_) => panic!("a client opened despite unread holds"),
+    }
+    std::fs::write(&legacy, r#"{"version":1,"holds":{}}"#).unwrap();
+    assert!(Client::local(dir.path(), "test-suite").await.is_ok());
 }
 
 #[tokio::test]
@@ -381,7 +551,7 @@ fn concurrent_audit_writers_keep_one_chain() {
                         let ks = client(&root).await;
                         for j in 0..5 {
                             let subject = format!("s-{i}-{j}");
-                            ks.place_legal_hold(subject.as_bytes(), "hold")
+                            ks.place_legal_hold(subject.as_bytes(), "H-1", "hold")
                                 .await
                                 .unwrap();
                         }

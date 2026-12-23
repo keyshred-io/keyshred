@@ -24,7 +24,7 @@ const EXIT_CODES: &str = "\
 Exit codes:
   0  success
   1  error
-  2  usage error, confirmation refused, or a hold would be replaced
+  2  usage error, confirmation refused, or a hold id reused with another reason
   3  forget refused: the subject is on legal hold
   4  audit log integrity check failed (verify, export)";
 
@@ -130,29 +130,33 @@ struct Subject {
 
 #[derive(Subcommand)]
 enum HoldCommand {
-    /// Place a legal hold: forget refuses the subject until it is released
+    /// Place a legal hold: forget refuses the subject while it has any hold
     ///
-    /// A subject has one hold at a time. Placing a hold with another reason
-    /// is refused unless --replace is given.
+    /// A subject can have several holds, one per legal matter, each released
+    /// separately. Hold ids and reasons are logged in the clear: use a matter
+    /// reference, never a person's name.
     Place {
         #[command(flatten)]
         subject: Subject,
-        /// Why the data must be kept (for example a case reference)
+        /// Hold id: the legal matter's reference (for example L-17)
+        #[arg(long = "id", value_name = "HOLD_ID")]
+        hold_id: String,
+        /// Why the data must be kept
         #[arg(long)]
         reason: String,
-        /// Replace an existing hold with a different reason
-        #[arg(long)]
-        replace: bool,
     },
-    /// Release a legal hold, so the subject can be forgotten again
+    /// Release one legal hold; the subject's other holds stay in force
     Release {
         #[command(flatten)]
         subject: Subject,
-        /// Why the hold ends (for example "case L-17 closed")
+        /// Hold id to release
+        #[arg(long = "id", value_name = "HOLD_ID")]
+        hold_id: String,
+        /// Why the hold ends (for example "L-17 closed")
         #[arg(long)]
         reason: String,
     },
-    /// Show whether a subject is on hold, and why
+    /// List a subject's legal holds
     Show {
         #[command(flatten)]
         subject: Subject,
@@ -225,12 +229,14 @@ fn run(cli: Cli) -> Result<(), Failure> {
         Command::Hold { command } => match command {
             HoldCommand::Place {
                 subject,
+                hold_id,
                 reason,
-                replace,
-            } => ops::hold_place(loc, &subject.subject, subject.hex, reason, *replace),
-            HoldCommand::Release { subject, reason } => {
-                ops::hold_release(loc, &subject.subject, subject.hex, reason)
-            }
+            } => ops::hold_place(loc, &subject.subject, subject.hex, hold_id, reason),
+            HoldCommand::Release {
+                subject,
+                hold_id,
+                reason,
+            } => ops::hold_release(loc, &subject.subject, subject.hex, hold_id, reason),
             HoldCommand::Show { subject } => ops::hold_show(loc, &subject.subject, subject.hex),
         },
         Command::Audit {

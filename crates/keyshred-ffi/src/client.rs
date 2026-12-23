@@ -48,7 +48,8 @@ fn fail(err: Error) -> i32 {
     set_error(&err.to_string());
     match err {
         Error::Integrity { .. } | Error::AuditIntegrity(_) => KS_ERR_AUTHENTICATION_FAILED,
-        Error::OnLegalHold => KS_ERR_LEGAL_HOLD,
+        Error::OnLegalHold { .. } | Error::HoldConflict { .. } => KS_ERR_LEGAL_HOLD,
+        Error::InvalidHold(_) => KS_ERR_INVALID_ARGUMENT,
         Error::PurposeRequired | Error::ReasonRequired | Error::NullSubject { .. } => {
             KS_ERR_INVALID_ARGUMENT
         }
@@ -567,10 +568,14 @@ pub unsafe extern "C" fn ks_string_free(s: *mut c_char) {
 ///
 /// # Safety
 /// As for `ks_legal_hold_place`.
+// The pointer and length pairs of the C functions it serves.
+#[allow(clippy::too_many_arguments)]
 unsafe fn hold(
     client: *const KsClient,
     subject_id: *const u8,
     subject_id_len: usize,
+    hold_id: *const u8,
+    hold_id_len: usize,
     reason: *const u8,
     reason_len: usize,
     changed: *mut i32,
@@ -583,22 +588,24 @@ unsafe fn hold(
         // SAFETY: live handle per the contract.
         let c = unsafe { &*client };
         // SAFETY: forwarded from the caller's contract.
-        let (subject, reason) = match unsafe {
+        let (subject, hold_id, reason) = match unsafe {
             (
                 slice(subject_id, subject_id_len),
+                text(hold_id, hold_id_len, "hold id"),
                 text(reason, reason_len, "reason"),
             )
         } {
-            (Some(s), Ok(r)) => (s, r),
-            (None, _) => return invalid("subject id is null"),
-            (_, Err(rc)) => return rc,
+            (Some(s), Ok(h), Ok(r)) => (s, h, r),
+            (None, _, _) => return invalid("subject id is null"),
+            (_, Err(rc), _) | (_, _, Err(rc)) => return rc,
         };
         let result = if place {
             c.runtime
-                .block_on(c.client.place_legal_hold(subject, reason))
+                .block_on(c.client.place_legal_hold(subject, hold_id, reason))
         } else {
             c.runtime
-                .block_on(c.client.release_legal_hold(subject, reason))
+                .block_on(c.client.release_legal_hold(subject, hold_id, reason))
+                .map(|released| released.is_some())
         };
         match result {
             // SAFETY: `changed` checked non-null above.
@@ -611,8 +618,10 @@ unsafe fn hold(
     })
 }
 
-/// Place a legal hold: `ks_forget` refuses the subject until it is released.
-/// `*changed` is 0 if an identical hold already existed.
+/// Place legal hold `hold_id` (the matter's reference) on a subject:
+/// `ks_forget` refuses the subject while it has any hold. `*changed` is 0 if
+/// the subject already had this hold with the same reason; a different reason
+/// fails with `KS_ERR_LEGAL_HOLD`.
 ///
 /// # Safety
 /// `client` must be a live handle, the pairs readable, `changed` writable.
@@ -621,6 +630,8 @@ pub unsafe extern "C" fn ks_legal_hold_place(
     client: *const KsClient,
     subject_id: *const u8,
     subject_id_len: usize,
+    hold_id: *const u8,
+    hold_id_len: usize,
     reason: *const u8,
     reason_len: usize,
     changed: *mut i32,
@@ -631,6 +642,8 @@ pub unsafe extern "C" fn ks_legal_hold_place(
             client,
             subject_id,
             subject_id_len,
+            hold_id,
+            hold_id_len,
             reason,
             reason_len,
             changed,
@@ -639,7 +652,8 @@ pub unsafe extern "C" fn ks_legal_hold_place(
     }
 }
 
-/// Release a legal hold. `*changed` is 0 if there was none.
+/// Release legal hold `hold_id` on a subject; other holds stay. `*changed` is
+/// 0 if the subject did not have it.
 ///
 /// # Safety
 /// As for `ks_legal_hold_place`.
@@ -648,6 +662,8 @@ pub unsafe extern "C" fn ks_legal_hold_release(
     client: *const KsClient,
     subject_id: *const u8,
     subject_id_len: usize,
+    hold_id: *const u8,
+    hold_id_len: usize,
     reason: *const u8,
     reason_len: usize,
     changed: *mut i32,
@@ -658,6 +674,8 @@ pub unsafe extern "C" fn ks_legal_hold_release(
             client,
             subject_id,
             subject_id_len,
+            hold_id,
+            hold_id_len,
             reason,
             reason_len,
             changed,
@@ -817,66 +835,44 @@ mod tests {
             KS_ERR_AUTHENTICATION_FAILED
         );
 
-        // A legal hold blocks forget.
-        let mut changed = 0;
-        let reason = b"litigation 7";
-        assert_eq!(
-            unsafe {
-                ks_legal_hold_place(
+        // Two legal holds block forget until both are released.
+        let hold_call = |place: bool, hold_id: &[u8]| {
+            let mut changed = -1;
+            let reason = b"litigation";
+            let f_ = if place {
+                ks_legal_hold_place
+            } else {
+                ks_legal_hold_release
+            };
+            let rc = unsafe {
+                f_(
                     f.client,
                     b"1".as_ptr(),
                     1,
+                    hold_id.as_ptr(),
+                    hold_id.len(),
                     reason.as_ptr(),
                     reason.len(),
                     &mut changed,
                 )
-            },
-            KS_OK
-        );
-        assert_eq!(changed, 1);
+            };
+            (rc, changed)
+        };
+        let forget = |cert: &mut *mut c_char| {
+            let why = b"erasure request 1";
+            unsafe { ks_forget(f.client, b"1".as_ptr(), 1, why.as_ptr(), why.len(), cert) }
+        };
+        assert_eq!(hold_call(true, b"L-17"), (KS_OK, 1));
+        assert_eq!(hold_call(true, b"R-3"), (KS_OK, 1));
+        assert_eq!(hold_call(true, b"R-3"), (KS_OK, 0));
+        assert_eq!(hold_call(true, b"").0, KS_ERR_INVALID_ARGUMENT);
         let mut cert = ptr::null_mut();
-        let why = b"erasure request 1";
-        assert_eq!(
-            unsafe {
-                ks_forget(
-                    f.client,
-                    b"1".as_ptr(),
-                    1,
-                    why.as_ptr(),
-                    why.len(),
-                    &mut cert,
-                )
-            },
-            KS_ERR_LEGAL_HOLD
-        );
-        assert_eq!(
-            unsafe {
-                ks_legal_hold_release(
-                    f.client,
-                    b"1".as_ptr(),
-                    1,
-                    reason.as_ptr(),
-                    reason.len(),
-                    &mut changed,
-                )
-            },
-            KS_OK
-        );
-        assert_eq!(changed, 1);
-
-        assert_eq!(
-            unsafe {
-                ks_forget(
-                    f.client,
-                    b"1".as_ptr(),
-                    1,
-                    why.as_ptr(),
-                    why.len(),
-                    &mut cert,
-                )
-            },
-            KS_OK
-        );
+        assert_eq!(forget(&mut cert), KS_ERR_LEGAL_HOLD);
+        assert_eq!(hold_call(false, b"L-17"), (KS_OK, 1));
+        assert_eq!(hold_call(false, b"L-17"), (KS_OK, 0));
+        assert_eq!(forget(&mut cert), KS_ERR_LEGAL_HOLD);
+        assert_eq!(hold_call(false, b"R-3"), (KS_OK, 1));
+        assert_eq!(forget(&mut cert), KS_OK);
         let json = unsafe { CStr::from_ptr(cert) }.to_str().unwrap().to_owned();
         unsafe { ks_string_free(cert) };
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();

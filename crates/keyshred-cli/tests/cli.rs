@@ -122,7 +122,7 @@ fn forget_destroys_keys_and_respects_holds() {
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let client = keyshred::Client::local(&dir, "dpo").await.unwrap();
         client
-            .place_legal_hold(b"4712", "litigation hold L-17")
+            .place_legal_hold(b"4712", "L-17", "litigation hold")
             .await
             .unwrap();
     });
@@ -270,72 +270,52 @@ fn missing_configuration_is_a_usage_error() {
 }
 
 #[test]
-fn holds_are_placed_shown_and_released() {
+fn several_holds_are_placed_shown_and_released() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("ks");
     let l = local(&dir);
     assert!(keyshred(&["--local", &l, "init"]).status.success());
     create_keys(&dir, &[b"4711"]);
+    let hold = |args: &[&str]| {
+        let mut all = vec!["--local", l.as_str(), "--actor", "legal", "hold"];
+        all.extend_from_slice(args);
+        keyshred(&all)
+    };
 
-    let none = keyshred(&["--local", &l, "hold", "show", "4711"]);
-    assert!(none.status.success());
-    assert!(stdout(&none).contains("is not on hold"));
-
-    let placed = keyshred(&[
-        "--local",
-        &l,
-        "--actor",
-        "legal",
-        "hold",
-        "place",
-        "4711",
-        "--reason",
-        "case L-17",
-    ]);
+    assert!(stdout(&hold(&["show", "4711"])).contains("is not on hold"));
+    let placed = hold(&["place", "4711", "--id", "L-17", "--reason", "litigation"]);
     assert!(placed.status.success(), "{}", stderr(&placed));
-    assert!(stdout(&placed).contains("hold placed"));
-    let shown = stdout(&keyshred(&["--local", &l, "hold", "show", "4711"]));
-    assert!(
-        shown.contains("\"case L-17\"") && shown.contains("placed by legal"),
-        "{shown}"
-    );
-
-    // Same reason: no change. Different reason: refused without --replace.
-    let same = keyshred(&[
-        "--local",
-        &l,
-        "hold",
+    assert!(stdout(&placed).contains("hold L-17 placed") && stdout(&placed).contains("1 hold(s)"));
+    let second = hold(&[
         "place",
         "4711",
+        "--id",
+        "R-3",
         "--reason",
-        "case L-17",
+        "regulator inquiry",
+    ]);
+    assert!(stdout(&second).contains("2 hold(s)"));
+    let same = hold(&[
+        "place",
+        "4711",
+        "--id",
+        "R-3",
+        "--reason",
+        "regulator inquiry",
     ]);
     assert!(same.status.success() && stdout(&same).contains("nothing changed"));
-    let other = keyshred(&[
-        "--local",
-        &l,
-        "hold",
-        "place",
-        "4711",
-        "--reason",
-        "case L-18",
-    ]);
-    assert_eq!(other.status.code(), Some(2));
-    assert!(stderr(&other).contains("--replace") && stderr(&other).contains("case L-17"));
-    let replaced = keyshred(&[
-        "--local",
-        &l,
-        "hold",
-        "place",
-        "4711",
-        "--reason",
-        "case L-18",
-        "--replace",
-    ]);
-    assert!(replaced.status.success());
-    assert!(stdout(&replaced).contains("previous hold: \"case L-17\""));
+    let conflict = hold(&["place", "4711", "--id", "R-3", "--reason", "something else"]);
+    assert_eq!(conflict.status.code(), Some(2));
+    assert!(stderr(&conflict).contains("different reason"));
 
-    // The hold blocks forget until released.
+    let shown = stdout(&hold(&["show", "4711"]));
+    assert!(shown.contains("2 hold(s)"), "{shown}");
+    assert!(
+        shown.contains("L-17: \"litigation\" (placed by legal"),
+        "{shown}"
+    );
+    assert!(shown.contains("R-3: \"regulator inquiry\""), "{shown}");
+
     let blocked = keyshred(&[
         "--local",
         &l,
@@ -346,27 +326,25 @@ fn holds_are_placed_shown_and_released() {
         "--yes",
     ]);
     assert_eq!(blocked.status.code(), Some(3));
-    let released = keyshred(&[
+    assert!(stderr(&blocked).contains("L-17, R-3"));
+
+    let released = hold(&["release", "4711", "--id", "L-17", "--reason", "L-17 closed"]);
+    assert!(stdout(&released).contains("released hold L-17"));
+    assert!(stdout(&released).contains("still on hold: R-3"));
+    let again = hold(&["release", "4711", "--id", "L-17", "--reason", "L-17 closed"]);
+    assert!(stdout(&again).contains("no hold L-17; nothing changed"));
+    let still = keyshred(&[
         "--local",
         &l,
-        "hold",
-        "release",
+        "forget",
         "4711",
         "--reason",
-        "cases closed",
+        "erasure request",
+        "--yes",
     ]);
-    assert!(released.status.success());
-    assert!(stdout(&released).contains("released; it was \"case L-18\""));
-    let again = keyshred(&[
-        "--local",
-        &l,
-        "hold",
-        "release",
-        "4711",
-        "--reason",
-        "cases closed",
-    ]);
-    assert!(stdout(&again).contains("not on hold; nothing changed"));
+    assert_eq!(still.status.code(), Some(3));
+    let last = hold(&["release", "4711", "--id", "R-3", "--reason", "R-3 closed"]);
+    assert!(stdout(&last).contains("no holds left"));
     assert!(keyshred(&[
         "--local",
         &l,
@@ -379,9 +357,13 @@ fn holds_are_placed_shown_and_released() {
     .status
     .success());
 
-    let empty = keyshred(&["--local", &l, "hold", "place", "1", "--reason", ""]);
-    assert_eq!(empty.status.code(), Some(2));
-    // Hold commands never create a store either.
+    for bad in [
+        vec!["place", "1", "--id", "L-1", "--reason", ""],
+        vec!["place", "1", "--id", " L-1", "--reason", "r"],
+        vec!["place", "1", "--reason", "r"],
+    ] {
+        assert_eq!(hold(&bad).status.code(), Some(2), "{bad:?}");
+    }
     let typo = tmp.path().join("typo");
     let out = keyshred(&["--local", &local(&typo), "hold", "show", "1"]);
     assert_eq!(out.status.code(), Some(1));
@@ -403,7 +385,7 @@ fn audit_export_filters_and_refuses_broken_chains() {
     assert!(keyshred(&["--local", &l, "init"]).status.success());
     create_keys(&dir, &[b"1", b"2"]);
     assert!(
-        keyshred(&["--local", &l, "hold", "place", "2", "--reason", "case"])
+        keyshred(&["--local", &l, "hold", "place", "2", "--id", "C-1", "--reason", "case"])
             .status
             .success()
     );
