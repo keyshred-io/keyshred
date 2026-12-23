@@ -46,9 +46,12 @@ stated purpose, and `forget` erases a subject without rewriting files.
   number with the new exit code 5, and re-running completes a partial run.
   Two audit entries per run (`bulk_started`, `bulk_done` with counts).
   Rust SDK: `Client::place_legal_hold_many` and `release_legal_hold_many`
-  returning a `BulkHoldReport` of `HoldOutcome`s. Python: the same method
-  names, returning a dict of counts, conflict indexes and failures. Not yet
-  in the C interface.
+  returning a `BulkHoldReport` of `HoldOutcome`s (with a public
+  `summary()`). Python: the same method names, returning a dict of counts,
+  conflict indexes and failures. C: `ks_legal_hold_place_many` and
+  `ks_legal_hold_release_many`, filling a caller-allocated array with one
+  `KS_HOLD_*` outcome per subject and returning the new `KS_ERR_PARTIAL`
+  (11) when some subjects conflict or failed.
 - `keyshred audit export`: JSON Lines export of the audit log (no personal
   data), verified first; `--after SEQ`, `--action`, `--output`,
   `--unverified`. Rust SDK: `keyshred::read_audit(location, verify)`.

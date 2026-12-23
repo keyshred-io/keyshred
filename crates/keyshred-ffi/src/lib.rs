@@ -297,6 +297,11 @@ mod tests {
             ("KS_ERR_LEGAL_HOLD", KS_ERR_LEGAL_HOLD),
             ("KS_ERR_CONFIG", KS_ERR_CONFIG),
             ("KS_ERR_KEY_ACCESS", KS_ERR_KEY_ACCESS),
+            ("KS_ERR_PARTIAL", KS_ERR_PARTIAL),
+            ("KS_HOLD_CHANGED", KS_HOLD_CHANGED),
+            ("KS_HOLD_UNCHANGED", KS_HOLD_UNCHANGED),
+            ("KS_HOLD_CONFLICT", KS_HOLD_CONFLICT),
+            ("KS_HOLD_FAILED", KS_HOLD_FAILED),
             ("KS_ERR_INTERNAL", KS_ERR_INTERNAL),
         ];
         for (name, value) in expected {
