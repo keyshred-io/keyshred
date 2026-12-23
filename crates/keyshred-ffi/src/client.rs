@@ -696,6 +696,62 @@ pub unsafe extern "C" fn ks_legal_hold_release(
     }
 }
 
+/// A subject's legal holds as NUL-terminated JSON in `*holds`: an array
+/// sorted by hold id, each element an object with `hold_id`, `reason`,
+/// `actor` and `placed_at` (RFC 3339, UTC); `[]` if the subject has none.
+/// Free it with `ks_string_free`. Reading holds is not recorded in the audit
+/// log, and the JSON never contains the subject id.
+///
+/// # Safety
+/// `client` must be a live handle, the subject pair readable, `holds`
+/// writable.
+#[no_mangle]
+pub unsafe extern "C" fn ks_legal_holds(
+    client: *const KsClient,
+    subject_id: *const u8,
+    subject_id_len: usize,
+    holds: *mut *mut c_char,
+) -> i32 {
+    guarded(|| {
+        if client.is_null() || holds.is_null() {
+            return invalid("client and holds are required");
+        }
+        // SAFETY: live handle per the contract.
+        let c = unsafe { &*client };
+        // SAFETY: forwarded from this function's contract.
+        let Some(subject) = (unsafe { slice(subject_id, subject_id_len) }) else {
+            return invalid("subject id is null");
+        };
+        let list = match c.runtime.block_on(c.client.legal_holds(subject)) {
+            Ok(l) => l,
+            Err(e) => return fail(e),
+        };
+        let json: Vec<serde_json::Value> = list
+            .iter()
+            .map(|h| {
+                serde_json::json!({
+                    "hold_id": h.hold_id,
+                    "reason": h.reason,
+                    "actor": h.actor,
+                    "placed_at": h.placed_at,
+                })
+            })
+            .collect();
+        let text = match serde_json::to_string(&json) {
+            Ok(t) => t,
+            Err(_) => return fail(Error::Internal("hold list serialisation")),
+        };
+        match CString::new(text) {
+            // SAFETY: `holds` checked non-null above.
+            Ok(s) => unsafe {
+                *holds = s.into_raw();
+                KS_OK
+            },
+            Err(_) => fail(Error::Internal("hold list contains NUL")),
+        }
+    })
+}
+
 /// Shared body of the bulk legal-hold functions.
 ///
 /// # Safety
@@ -1036,6 +1092,34 @@ mod tests {
         assert_eq!(hold_call(true, b"R-3"), (KS_OK, 1));
         assert_eq!(hold_call(true, b"R-3"), (KS_OK, 0));
         assert_eq!(hold_call(true, b"").0, KS_ERR_INVALID_ARGUMENT);
+        let list = |subject: &[u8]| {
+            let mut out = ptr::null_mut();
+            let rc = unsafe { ks_legal_holds(f.client, subject.as_ptr(), subject.len(), &mut out) };
+            assert_eq!(rc, KS_OK, "{}", last_error());
+            let json = unsafe { CStr::from_ptr(out) }.to_str().unwrap().to_owned();
+            unsafe { ks_string_free(out) };
+            serde_json::from_str::<serde_json::Value>(&json).unwrap()
+        };
+        let held = list(b"1");
+        let ids: Vec<&str> = held
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["hold_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["L-17", "R-3"]);
+        assert_eq!(held[0]["reason"], "litigation");
+        assert!(held[0]["actor"].is_string() && held[0]["placed_at"].is_string());
+        assert_eq!(list(b"2"), serde_json::json!([]));
+        let mut out = ptr::null_mut();
+        assert_eq!(
+            unsafe { ks_legal_holds(f.client, ptr::null(), 1, &mut out) },
+            KS_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            unsafe { ks_legal_holds(f.client, b"1".as_ptr(), 1, ptr::null_mut()) },
+            KS_ERR_INVALID_ARGUMENT
+        );
         let mut cert = ptr::null_mut();
         assert_eq!(forget(&mut cert), KS_ERR_LEGAL_HOLD);
         assert_eq!(hold_call(false, b"L-17"), (KS_OK, 1));

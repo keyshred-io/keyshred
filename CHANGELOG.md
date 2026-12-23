@@ -52,6 +52,8 @@ stated purpose, and `forget` erases a subject without rewriting files.
   `ks_legal_hold_release_many`, filling a caller-allocated array with one
   `KS_HOLD_*` outcome per subject and returning the new `KS_ERR_PARTIAL`
   (11) when some subjects conflict or failed.
+- C: `ks_legal_holds` lists a subject's holds as JSON (free with
+  `ks_string_free`), with the same fields as the Python dicts.
 - `keyshred audit export`: JSON Lines export of the audit log (no personal
   data), verified first; `--after SEQ`, `--action`, `--output`,
   `--unverified`. Rust SDK: `keyshred::read_audit(location, verify)`.
