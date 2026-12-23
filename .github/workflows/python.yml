@@ -123,3 +123,8 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@release/v1
         with:
           repository-url: ${{ inputs.publish == 'testpypi' && 'https://test.pypi.org/legacy/' || 'https://upload.pypi.org/legacy/' }}
+          # A TestPyPI dry run can be repeated: files already uploaded are
+          # skipped. On PyPI a re-upload must fail, never pass silently.
+          skip-existing: ${{ inputs.publish == 'testpypi' }}
+          # PEP 740 attestations (signed provenance, via Trusted Publishing).
+          attestations: true

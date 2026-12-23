@@ -50,6 +50,11 @@ local emulators, and `scripts/ffi-smoke.sh` links the C library.
 
 ## What a pull request needs
 
+`main` is protected: every change goes through a pull request, and the Linux
+CI, Python, MSRV, cargo-deny and object-storage checks must pass before it
+can merge ([docs/releasing.md](docs/releasing.md) lists them). macOS and fuzz
+jobs also run where relevant but are not required.
+
 - **Tests for every behaviour change.** Bug fixes come with a test that fails
   without the fix.
 - **Documentation in the same pull request:** doc comments on public items,

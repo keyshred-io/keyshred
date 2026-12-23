@@ -1,0 +1,29 @@
+# Code owners are asked to review every pull request that touches their
+# paths. While KeyShred has one maintainer, every path has the same owner;
+# the sections mark the security-sensitive areas, to be given to a reviewers
+# team (for example @keyshred-io/crypto-reviewers) as maintainers join.
+
+# Default: everything.
+*                                   @Aleksey-Movchanyuk
+
+# Cryptography and on-disk formats: changes need a spec update and, for the
+# format, a new version byte and new test vectors (CLAUDE.md section 5).
+/crates/keyshred-core/              @Aleksey-Movchanyuk
+/docs/spec/                         @Aleksey-Movchanyuk
+/testdata/                          @Aleksey-Movchanyuk
+/scripts/verify_shard_vectors.py    @Aleksey-Movchanyuk
+
+# Key store, KMS, forget, legal holds and audit.
+/crates/keyshred-store/             @Aleksey-Movchanyuk
+/crates/keyshred-kms/               @Aleksey-Movchanyuk
+/crates/keyshred/src/audit.rs       @Aleksey-Movchanyuk
+/crates/keyshred/src/client.rs      @Aleksey-Movchanyuk
+
+# The only crate allowed to use `unsafe`.
+/crates/keyshred-ffi/               @Aleksey-Movchanyuk
+
+# Supply chain: CI, releases, publishing, dependency policy.
+/.github/                           @Aleksey-Movchanyuk
+/deny.toml                          @Aleksey-Movchanyuk
+/Cargo.lock                         @Aleksey-Movchanyuk
+/scripts/release-check.sh           @Aleksey-Movchanyuk
