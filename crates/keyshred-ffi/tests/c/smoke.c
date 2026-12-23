@@ -2,14 +2,106 @@
  * Copyright 2026 DataToGo Limited
  * SPDX-License-Identifier: Apache-2.0
  *
- * Smoke test: link libkeyshred.a from C and round-trip one value.
+ * Smoke test: link libkeyshred.a from C, round-trip one value, then place
+ * and release a legal hold on several subjects with a local development
+ * client in the empty folder given as the only argument.
  * Run by scripts/ffi-smoke.sh and in CI.
  */
 #include <stdio.h>
 #include <string.h>
 #include "keyshred.h"
 
-int main(void) {
+#define N_SUBJECTS 3
+
+static ks_bytes text_bytes(const char *s) {
+    ks_bytes b = {(const uint8_t *)s, strlen(s)};
+    return b;
+}
+
+/* Place (place != 0) or release hold L-17 on n subjects; check the return
+ * code and every outcome. Returns 0 if all match. */
+static int bulk(const ks_client *client, int place, const char *const *subjects,
+                size_t n, const char *reason, int32_t want_rc, const int32_t *want) {
+    ks_bytes ids[N_SUBJECTS + 1];
+    int32_t outcomes[N_SUBJECTS + 1];
+    const char *hold_id = "L-17";
+    size_t i;
+    int32_t rc;
+    if (n > N_SUBJECTS + 1) return 1;
+    for (i = 0; i < n; i++) {
+        ids[i] = text_bytes(subjects[i]);
+        outcomes[i] = -1;
+    }
+    rc = (place ? ks_legal_hold_place_many : ks_legal_hold_release_many)(
+        client, ids, n,
+        (const uint8_t *)hold_id, strlen(hold_id),
+        (const uint8_t *)reason, strlen(reason),
+        outcomes);
+    if (rc != want_rc) {
+        fprintf(stderr, "bulk %s: got %d, want %d (%s)\n",
+                place ? "place" : "release", rc, want_rc, ks_last_error());
+        return 1;
+    }
+    for (i = 0; i < n; i++) {
+        if (outcomes[i] != want[i]) {
+            fprintf(stderr, "bulk %s: subject %zu outcome %d, want %d\n",
+                    place ? "place" : "release", i, outcomes[i], want[i]);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int32_t forget(const ks_client *client, const char *subject) {
+    char *certificate = NULL;
+    const char *reason = "erasure request";
+    int32_t rc = ks_forget(client, (const uint8_t *)subject, strlen(subject),
+                           (const uint8_t *)reason, strlen(reason), &certificate);
+    ks_string_free(certificate);
+    return rc;
+}
+
+static int bulk_holds(const char *dir) {
+    ks_client *client = NULL;
+    const char *subjects[N_SUBJECTS] = {"4711", "4712", "4713"};
+    const char *overlap[2] = {"4711", "4714"};
+    const char *all[N_SUBJECTS + 1] = {"4711", "4712", "4713", "4714"};
+    const int32_t changed[N_SUBJECTS + 1] = {KS_HOLD_CHANGED, KS_HOLD_CHANGED,
+                                             KS_HOLD_CHANGED, KS_HOLD_CHANGED};
+    const int32_t unchanged[N_SUBJECTS] = {KS_HOLD_UNCHANGED, KS_HOLD_UNCHANGED,
+                                           KS_HOLD_UNCHANGED};
+    const int32_t conflict[2] = {KS_HOLD_CONFLICT, KS_HOLD_CHANGED};
+    int failed = 1;
+
+    if (ks_client_open_local(dir, "c-smoke", &client) != KS_OK) {
+        fprintf(stderr, "ks_client_open_local failed: %s\n", ks_last_error());
+        return 1;
+    }
+    if (bulk(client, 1, subjects, N_SUBJECTS, "litigation", KS_OK, changed)) goto done;
+    /* The same call again changes nothing. */
+    if (bulk(client, 1, subjects, N_SUBJECTS, "litigation", KS_OK, unchanged)) goto done;
+    if (forget(client, "4712") != KS_ERR_LEGAL_HOLD) {
+        fprintf(stderr, "forget of a held subject was not refused\n");
+        goto done;
+    }
+    /* Another reason conflicts on 4711; 4714 is placed anyway. */
+    if (bulk(client, 1, overlap, 2, "other matter", KS_ERR_PARTIAL, conflict)) goto done;
+    if (bulk(client, 0, all, N_SUBJECTS + 1, "settled", KS_OK, changed)) goto done;
+    if (forget(client, "4712") != KS_OK) {
+        fprintf(stderr, "forget after release failed: %s\n", ks_last_error());
+        goto done;
+    }
+    failed = 0;
+done:
+    ks_client_free(client);
+    return failed;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2) {
+        fprintf(stderr, "usage: %s EMPTY_DIR\n", argv[0]);
+        return 2;
+    }
     uint8_t dek[KS_DEK_LEN], key_id[KS_KEY_ID_LEN], got_id[KS_KEY_ID_LEN];
     memset(dek, 9, sizeof dek);   /* fixed test key, never a real key */
     memset(key_id, 3, sizeof key_id);
@@ -54,6 +146,7 @@ int main(void) {
         fprintf(stderr, "ks_key_id failed\n");
         return 1;
     }
+    if (bulk_holds(argv[1]) != 0) return 1;
     printf("libkeyshred %s: C smoke test passed\n", ks_version());
     return 0;
 }
