@@ -29,7 +29,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const META_PATH: &str = "v1/meta.json";
 const HEAD_PATH: &str = "v1/head.json";
-const HOLDS_PATH: &str = "v1/holds.json";
+/// The pre-release (0.0.x) single-file hold list; see the spec, section 5.
+const LEGACY_HOLDS_PATH: &str = "v1/holds.json";
 const META_FORMAT: &str = "keyshred-audit";
 const AUDIT_KEY_CONTEXT: &[u8] = b"keyshred/audit-key/v1";
 const SUBJECT_LABEL: &[u8] = b"keyshred/subject/v1";
@@ -82,6 +83,9 @@ pub struct AuditEvent {
     pub purpose: Option<String>,
     /// Result, for example `key_destroyed`.
     pub outcome: Option<String>,
+    /// Legal holds concerned: the hold placed or released, or the holds that
+    /// blocked a forget.
+    pub hold_ids: Option<Vec<String>>,
 }
 
 /// One entry in the audit log, as stored.
@@ -120,6 +124,10 @@ pub struct AuditRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     /// Result.
     pub outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Legal holds concerned (omitted when absent, so entries written before
+    /// this field existed keep their hashes).
+    pub hold_ids: Option<Vec<String>>,
     /// Hash of the previous entry (all zeros for the first).
     pub prev_hash: String,
     /// SHA-256 over this entry without `hash`, hex.
@@ -156,9 +164,11 @@ struct Head {
     hash: String,
 }
 
-/// A legal hold on one subject.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// One legal hold on a subject (see `docs/spec/legal-holds.md`).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LegalHold {
+    /// The hold's id, normally the legal matter's reference (`L-17`).
+    pub hold_id: String,
     /// Why the subject's data must be kept.
     pub reason: String,
     /// Who placed the hold.
@@ -167,11 +177,68 @@ pub struct LegalHold {
     pub placed_at: String,
 }
 
-#[derive(Serialize, Deserialize, Default)]
-struct Holds {
+/// A hold as stored, under its hold id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredHold {
+    reason: String,
+    actor: String,
+    placed_at: String,
+}
+
+/// One subject's holds: `v1/holds/<subject_hash>.json`.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubjectHolds {
+    format: String,
     version: u32,
-    /// Keyed by subject hash.
-    holds: BTreeMap<String, LegalHold>,
+    holds: BTreeMap<String, StoredHold>,
+}
+
+const HOLDS_FORMAT: &str = "keyshred-holds";
+/// The most holds one subject can have.
+pub const MAX_HOLDS_PER_SUBJECT: usize = 100;
+const MAX_HOLD_ID_LEN: usize = 128;
+const MAX_HOLD_REASON_LEN: usize = 1024;
+
+fn holds_path(subject_hash: &str) -> String {
+    format!("v1/holds/{subject_hash}.json")
+}
+
+/// Check a hold id: 1 to 128 bytes, no control characters, no surrounding
+/// whitespace.
+pub(crate) fn check_hold_id(id: &str) -> Result<(), Error> {
+    if id.is_empty() || id.len() > MAX_HOLD_ID_LEN {
+        return Err(Error::InvalidHold(format!(
+            "a hold id must be 1 to {MAX_HOLD_ID_LEN} bytes"
+        )));
+    }
+    if id.trim() != id || id.chars().any(char::is_control) {
+        return Err(Error::InvalidHold(
+            "a hold id must not contain control characters or surrounding whitespace".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Check a hold reason: 1 to 1024 bytes, not only whitespace.
+pub(crate) fn check_hold_reason(reason: &str) -> Result<(), Error> {
+    if reason.trim().is_empty() {
+        return Err(Error::ReasonRequired);
+    }
+    if reason.len() > MAX_HOLD_REASON_LEN {
+        return Err(Error::InvalidHold(format!(
+            "a hold reason must be at most {MAX_HOLD_REASON_LEN} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// What [`AuditLog::add_hold`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HoldAdded {
+    Added,
+    AlreadyPresent,
 }
 
 /// The audit log and legal-hold list, on any [`BlobStore`]. Keep it in a
@@ -216,10 +283,147 @@ fn store_err(e: StoreError) -> Error {
     Error::Audit(e.to_string())
 }
 
+const NOT_FOUND: &str = "no audit log found at this location";
+
+/// Fail if the pre-release single-file hold list still holds entries, so no
+/// hold is silently ignored (spec section 5).
+async fn refuse_legacy_holds(blobs: &dyn BlobStore) -> Result<(), Error> {
+    #[derive(Deserialize)]
+    struct Legacy {
+        #[serde(default)]
+        holds: BTreeMap<String, serde_json::Value>,
+    }
+    if let Some(legacy) = get_json_at::<Legacy>(blobs, LEGACY_HOLDS_PATH).await? {
+        if !legacy.holds.is_empty() {
+            return Err(Error::Audit(format!(
+                "this audit log has {} legal hold(s) in the pre-release format \
+                 ({LEGACY_HOLDS_PATH}), which this version does not read. Release them with \
+                 the version that placed them, then place them again with this version",
+                legacy.holds.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The result of verifying an audit log's hash chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditSummary {
+    /// Number of entries, all verified.
+    pub entries: u64,
+    /// The newest entry's hash: record it elsewhere to detect a later
+    /// truncation of the log.
+    pub head_hash: Option<String>,
+    /// The newest entry's time, RFC 3339 in UTC.
+    pub head_at: Option<String>,
+}
+
+async fn get_json_at<T: for<'de> Deserialize<'de>>(
+    blobs: &dyn BlobStore,
+    path: &str,
+) -> Result<Option<T>, Error> {
+    match blobs.get(path).await.map_err(store_err)? {
+        None => Ok(None),
+        Some(blob) => serde_json::from_slice(&blob.bytes)
+            .map(Some)
+            .map_err(|_| Error::Audit(format!("{path} is malformed"))),
+    }
+}
+
+async fn read_entries(blobs: &dyn BlobStore) -> Result<Vec<AuditRecord>, Error> {
+    let mut out = Vec::new();
+    while let Some(e) = get_json_at::<AuditRecord>(blobs, &entry_path(out.len() as u64 + 1)).await?
+    {
+        out.push(e);
+    }
+    Ok(out)
+}
+
+/// Every entry of the audit log in `blobs`, and its recorded head. Fails if
+/// there is no audit log at `blobs`.
+async fn load(blobs: &dyn BlobStore) -> Result<(Vec<AuditRecord>, Option<Head>), Error> {
+    if blobs.get(META_PATH).await.map_err(store_err)?.is_none() {
+        return Err(Error::Audit(NOT_FOUND.into()));
+    }
+    let entries = read_entries(blobs).await?;
+    let head = get_json_at::<Head>(blobs, HEAD_PATH).await?;
+    Ok((entries, head))
+}
+
+/// Check sequence numbers, links and hashes, and that no entries are missing
+/// before the recorded head.
+fn check_chain(entries: &[AuditRecord], head: Option<&Head>) -> Result<AuditSummary, Error> {
+    let mut prev = GENESIS.to_string();
+    for (i, e) in entries.iter().enumerate() {
+        let expected_seq = i as u64 + 1;
+        if e.seq != expected_seq || e.prev_hash != prev || e.compute_hash()? != e.hash {
+            return Err(Error::AuditIntegrity(format!(
+                "audit log entry {expected_seq} is altered or out of place"
+            )));
+        }
+        prev = e.hash.clone();
+    }
+    if let Some(head) = head {
+        if head.seq > entries.len() as u64 {
+            return Err(Error::AuditIntegrity(format!(
+                "audit log is missing entries after {} (head is at {})",
+                entries.len(),
+                head.seq
+            )));
+        }
+    }
+    let last = entries.last();
+    Ok(AuditSummary {
+        entries: entries.len() as u64,
+        head_hash: last.map(|e| e.hash.clone()),
+        head_at: last.map(|e| e.at.clone()),
+    })
+}
+
+/// Verify the hash chain of the audit log in `blobs`: sequence numbers, links
+/// and hashes, and that no entries are missing before the recorded head.
+/// Needs read access to the log only: no KMS, no key store. Fails if there is
+/// no audit log at `blobs`.
+pub async fn verify_chain(blobs: &dyn BlobStore) -> Result<AuditSummary, Error> {
+    let (entries, head) = load(blobs).await?;
+    check_chain(&entries, head.as_ref())
+}
+
+/// Read every entry of the audit log in `blobs`, oldest first, after checking
+/// the hash chain (unless `verify` is false). Read access only.
+pub async fn read_chain(
+    blobs: &dyn BlobStore,
+    verify: bool,
+) -> Result<(Vec<AuditRecord>, Option<AuditSummary>), Error> {
+    let (entries, head) = load(blobs).await?;
+    let summary = if verify {
+        Some(check_chain(&entries, head.as_ref())?)
+    } else {
+        None
+    };
+    Ok((entries, summary))
+}
+
 impl AuditLog {
     /// Open the audit log at `blobs`, creating it (with a new audit key wrapped
     /// by `kms`) if it does not exist.
     pub async fn open_or_init(blobs: Arc<dyn BlobStore>, kms: Arc<dyn Kms>) -> Result<Self, Error> {
+        Ok(Self::open_or_create(blobs, kms, true).await?.0)
+    }
+
+    /// Open an existing audit log. Fails if there is none at `blobs`, so a
+    /// mistyped location is reported instead of starting a new, empty log.
+    pub async fn open(blobs: Arc<dyn BlobStore>, kms: Arc<dyn Kms>) -> Result<Self, Error> {
+        Ok(Self::open_or_create(blobs, kms, false).await?.0)
+    }
+
+    /// Open the log, or with `create` make it if absent. Returns whether it
+    /// was created.
+    pub(crate) async fn open_or_create(
+        blobs: Arc<dyn BlobStore>,
+        kms: Arc<dyn Kms>,
+        create: bool,
+    ) -> Result<(Self, bool), Error> {
         for _ in 0..2 {
             if let Some(blob) = blobs.get(META_PATH).await.map_err(store_err)? {
                 let meta: Meta = serde_json::from_slice(&blob.bytes)
@@ -240,7 +444,11 @@ impl AuditLog {
                         &[AUDIT_KEY_CONTEXT, meta.audit_id.as_bytes()].concat(),
                     )
                     .await?;
-                return Ok(AuditLog { blobs, audit_key });
+                refuse_legacy_holds(blobs.as_ref()).await?;
+                return Ok((AuditLog { blobs, audit_key }, false));
+            }
+            if !create {
+                return Err(Error::Audit(NOT_FOUND.into()));
             }
             let mut id = [0u8; 16];
             OsRng.try_fill_bytes(&mut id).map_err(|_| Error::Rng)?;
@@ -263,10 +471,13 @@ impl AuditLog {
                 .map_err(store_err)?
             {
                 PutOutcome::Written(_) => {
-                    return Ok(AuditLog {
-                        blobs,
-                        audit_key: key,
-                    })
+                    return Ok((
+                        AuditLog {
+                            blobs,
+                            audit_key: key,
+                        },
+                        true,
+                    ))
                 }
                 PutOutcome::Conflict => continue, // created concurrently; open it
             }
@@ -329,6 +540,7 @@ impl AuditLog {
                 key_id: event.key_id.clone(),
                 purpose: event.purpose.clone(),
                 outcome: event.outcome.clone(),
+                hold_ids: event.hold_ids.clone(),
                 prev_hash: prev,
                 hash: String::new(),
             };
@@ -366,97 +578,142 @@ impl AuditLog {
 
     /// Read every entry, in order.
     pub async fn entries(&self) -> Result<Vec<AuditRecord>, Error> {
-        let mut out = Vec::new();
-        while let Some((e, _)) = self
-            .get_json::<AuditRecord>(&entry_path(out.len() as u64 + 1))
-            .await?
-        {
-            out.push(e);
-        }
-        Ok(out)
+        read_entries(self.blobs.as_ref()).await
     }
 
     /// Check the whole chain: sequence numbers, links and hashes. Returns the
     /// number of entries, or an error naming the first bad entry.
     pub async fn verify(&self) -> Result<u64, Error> {
-        let entries = self.entries().await?;
-        let mut prev = GENESIS.to_string();
-        for (i, e) in entries.iter().enumerate() {
-            let expected_seq = i as u64 + 1;
-            if e.seq != expected_seq || e.prev_hash != prev || e.compute_hash()? != e.hash {
-                return Err(Error::Audit(format!(
-                    "audit log entry {expected_seq} is altered or out of place"
-                )));
-            }
-            prev = e.hash.clone();
-        }
-        if let Some((head, _)) = self.get_json::<Head>(HEAD_PATH).await? {
-            if head.seq > entries.len() as u64 {
-                return Err(Error::Audit(format!(
-                    "audit log is missing entries after {} (head is at {})",
-                    entries.len(),
-                    head.seq
-                )));
-            }
-        }
-        Ok(entries.len() as u64)
+        Ok(verify_chain(self.blobs.as_ref()).await?.entries)
     }
 
-    /// The legal hold on a subject hash, if any.
-    pub async fn legal_hold(&self, subject_hash: &str) -> Result<Option<LegalHold>, Error> {
+    /// A subject's holds, sorted by hold id (empty if none).
+    pub async fn legal_holds(&self, subject_hash: &str) -> Result<Vec<LegalHold>, Error> {
         Ok(self
-            .get_json::<Holds>(HOLDS_PATH)
+            .read_holds(subject_hash)
             .await?
-            .and_then(|(h, _)| h.holds.get(subject_hash).cloned()))
+            .map(|(h, _)| {
+                h.holds
+                    .into_iter()
+                    .map(|(hold_id, s)| LegalHold {
+                        hold_id,
+                        reason: s.reason,
+                        actor: s.actor,
+                        placed_at: s.placed_at,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 
-    /// Add (`Some`) or remove (`None`) a hold. Returns whether anything changed.
-    pub(crate) async fn set_hold(
+    async fn read_holds(
         &self,
         subject_hash: &str,
-        hold: Option<LegalHold>,
-    ) -> Result<bool, Error> {
+    ) -> Result<Option<(SubjectHolds, keyshred_store::Version)>, Error> {
+        let path = holds_path(subject_hash);
+        match self.get_json::<SubjectHolds>(&path).await? {
+            Some((h, _)) if h.format != HOLDS_FORMAT || h.version != 1 => Err(Error::Audit(
+                format!("{path} has an unsupported format; treating the subject as held"),
+            )),
+            other => Ok(other),
+        }
+    }
+
+    /// Change one subject's holds with a conditional write, retrying on
+    /// conflict. `change` returns whether it changed anything.
+    async fn update_holds<T>(
+        &self,
+        subject_hash: &str,
+        mut change: impl FnMut(&mut BTreeMap<String, StoredHold>) -> Result<(bool, T), Error>,
+    ) -> Result<T, Error> {
+        let path = holds_path(subject_hash);
         for _ in 0..MAX_ATTEMPTS {
-            let current = self.get_json::<Holds>(HOLDS_PATH).await?;
-            let (mut holds, mode) = match current {
+            let (mut holds, mode) = match self.read_holds(subject_hash).await? {
                 Some((h, v)) => (h, PutMode::Update(v)),
                 None => (
-                    Holds {
+                    SubjectHolds {
+                        format: HOLDS_FORMAT.into(),
                         version: 1,
-                        ..Holds::default()
+                        holds: BTreeMap::new(),
                     },
                     PutMode::Create,
                 ),
             };
-            let changed = match &hold {
-                // Re-placing a hold for the same reason changes nothing.
-                Some(h) if holds.holds.get(subject_hash).map(|x| &x.reason) == Some(&h.reason) => {
-                    false
-                }
-                Some(h) => {
-                    holds.holds.insert(subject_hash.into(), h.clone());
-                    true
-                }
-                None => holds.holds.remove(subject_hash).is_some(),
-            };
+            let (changed, result) = change(&mut holds.holds)?;
             if !changed {
-                return Ok(false);
+                return Ok(result);
             }
             let json =
                 serde_json::to_vec_pretty(&holds).map_err(|e| Error::Audit(e.to_string()))?;
             match self
                 .blobs
-                .put(HOLDS_PATH, &json, mode)
+                .put(&path, &json, mode)
                 .await
                 .map_err(store_err)?
             {
-                PutOutcome::Written(_) => return Ok(true),
+                PutOutcome::Written(_) => return Ok(result),
                 PutOutcome::Conflict => continue,
             }
         }
         Err(Error::Audit(
             "too many concurrent hold updates; try again".into(),
         ))
+    }
+
+    /// Add a hold. Placing an existing hold id with the same reason changes
+    /// nothing; with a different reason it is a [`Error::HoldConflict`].
+    pub(crate) async fn add_hold(
+        &self,
+        subject_hash: &str,
+        hold: &LegalHold,
+    ) -> Result<HoldAdded, Error> {
+        self.update_holds(subject_hash, |holds| match holds.get(&hold.hold_id) {
+            Some(existing) if existing.reason == hold.reason => {
+                Ok((false, HoldAdded::AlreadyPresent))
+            }
+            Some(_) => Err(Error::HoldConflict {
+                hold_id: hold.hold_id.clone(),
+            }),
+            None if holds.len() >= MAX_HOLDS_PER_SUBJECT => Err(Error::InvalidHold(format!(
+                "a subject can have at most {MAX_HOLDS_PER_SUBJECT} holds"
+            ))),
+            None => {
+                holds.insert(
+                    hold.hold_id.clone(),
+                    StoredHold {
+                        reason: hold.reason.clone(),
+                        actor: hold.actor.clone(),
+                        placed_at: hold.placed_at.clone(),
+                    },
+                );
+                Ok((true, HoldAdded::Added))
+            }
+        })
+        .await
+    }
+
+    /// Remove a hold by id. Returns the removed hold, or `None` if the
+    /// subject did not have it.
+    pub(crate) async fn remove_hold(
+        &self,
+        subject_hash: &str,
+        hold_id: &str,
+    ) -> Result<Option<LegalHold>, Error> {
+        self.update_holds(subject_hash, |holds| {
+            Ok(match holds.remove(hold_id) {
+                Some(s) => (
+                    true,
+                    Some(LegalHold {
+                        hold_id: hold_id.into(),
+                        reason: s.reason,
+                        actor: s.actor,
+                        placed_at: s.placed_at,
+                    }),
+                ),
+                None => (false, None),
+            })
+        })
+        .await
     }
 }
 

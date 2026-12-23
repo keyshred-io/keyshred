@@ -54,8 +54,11 @@ fn to_py(err: SdkError) -> PyErr {
         SdkError::Policy(_) | SdkError::Schema(_) | SdkError::NullSubject { .. } => {
             PolicyError::new_err(msg)
         }
-        SdkError::Integrity { .. } => IntegrityError::new_err(msg),
-        SdkError::OnLegalHold => LegalHoldError::new_err(msg),
+        SdkError::Integrity { .. } | SdkError::AuditIntegrity(_) => IntegrityError::new_err(msg),
+        SdkError::OnLegalHold { .. } | SdkError::HoldConflict { .. } => {
+            LegalHoldError::new_err(msg)
+        }
+        SdkError::InvalidHold(_) => PyValueError::new_err(msg),
         SdkError::PurposeRequired | SdkError::ReasonRequired => PyValueError::new_err(msg),
         _ => KeyShredError::new_err(msg),
     }
@@ -314,37 +317,90 @@ impl Client {
         py.import("json")?.call_method1("loads", (cert.to_json(),))
     }
 
-    /// Place a legal hold; `forget` refuses the subject until it is released.
-    /// Returns False if an identical hold already existed.
-    #[pyo3(signature = (subject_id, reason))]
+    /// Place legal hold `hold_id` (the legal matter's reference, such as
+    /// "L-17") on a subject. `forget` refuses the subject while it has any
+    /// hold; each hold is released separately. Returns False if the subject
+    /// already had this hold with the same reason; a different reason raises
+    /// LegalHoldError. Hold ids and reasons are logged: no personal data.
+    #[pyo3(signature = (subject_id, hold_id, reason))]
     fn place_legal_hold(
         &self,
         py: Python<'_>,
         subject_id: &Bound<'_, PyAny>,
+        hold_id: &str,
         reason: &str,
     ) -> PyResult<bool> {
         let subject = subject_bytes(subject_id)?;
         py.detach(|| {
             self.runtime
-                .block_on(self.inner.place_legal_hold(&subject, reason))
+                .block_on(self.inner.place_legal_hold(&subject, hold_id, reason))
         })
         .map_err(to_py)
     }
 
-    /// Release a legal hold. Returns False if there was none.
-    #[pyo3(signature = (subject_id, reason))]
-    fn release_legal_hold(
+    /// Release legal hold `hold_id` on a subject; other holds stay. Returns
+    /// the released hold as a dict, or None if the subject did not have it.
+    #[pyo3(signature = (subject_id, hold_id, reason))]
+    fn release_legal_hold<'py>(
         &self,
-        py: Python<'_>,
-        subject_id: &Bound<'_, PyAny>,
+        py: Python<'py>,
+        subject_id: &Bound<'py, PyAny>,
+        hold_id: &str,
         reason: &str,
-    ) -> PyResult<bool> {
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
         let subject = subject_bytes(subject_id)?;
-        py.detach(|| {
-            self.runtime
-                .block_on(self.inner.release_legal_hold(&subject, reason))
-        })
-        .map_err(to_py)
+        let released = py
+            .detach(|| {
+                self.runtime
+                    .block_on(self.inner.release_legal_hold(&subject, hold_id, reason))
+            })
+            .map_err(to_py)?;
+        released.map(|h| hold_dict(py, &h)).transpose()
+    }
+
+    /// Place legal hold `hold_id` on many subjects (an iterable of str, int or
+    /// bytes). Each subject succeeds or fails on its own; calling again with
+    /// the same arguments completes a partial run. Returns a dict with counts
+    /// "changed" and "unchanged", "conflicts" (indexes of subjects that have
+    /// the hold id with another reason) and "failed" (list of (index,
+    /// message)).
+    #[pyo3(signature = (subject_ids, hold_id, reason))]
+    fn place_legal_hold_many<'py>(
+        &self,
+        py: Python<'py>,
+        subject_ids: &Bound<'py, PyAny>,
+        hold_id: &str,
+        reason: &str,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        self.bulk_hold(py, subject_ids, hold_id, reason, true)
+    }
+
+    /// Release legal hold `hold_id` on many subjects; other holds stay. Same
+    /// result as `place_legal_hold_many` ("unchanged": did not have it).
+    #[pyo3(signature = (subject_ids, hold_id, reason))]
+    fn release_legal_hold_many<'py>(
+        &self,
+        py: Python<'py>,
+        subject_ids: &Bound<'py, PyAny>,
+        hold_id: &str,
+        reason: &str,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        self.bulk_hold(py, subject_ids, hold_id, reason, false)
+    }
+
+    /// A subject's legal holds, sorted by hold id, as dicts with hold_id,
+    /// reason, actor and placed_at (empty if none).
+    #[pyo3(signature = (subject_id))]
+    fn legal_holds<'py>(
+        &self,
+        py: Python<'py>,
+        subject_id: &Bound<'py, PyAny>,
+    ) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        let subject = subject_bytes(subject_id)?;
+        let holds = py
+            .detach(|| self.runtime.block_on(self.inner.legal_holds(&subject)))
+            .map_err(to_py)?;
+        holds.iter().map(|h| hold_dict(py, h)).collect()
     }
 
     /// Check the audit log's hash chain; returns the number of entries.
@@ -365,6 +421,52 @@ impl Client {
 }
 
 impl Client {
+    fn bulk_hold<'py>(
+        &self,
+        py: Python<'py>,
+        subject_ids: &Bound<'py, PyAny>,
+        hold_id: &str,
+        reason: &str,
+        place: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let subjects: Vec<Vec<u8>> = subject_ids
+            .try_iter()?
+            .map(|item| subject_bytes(&item?))
+            .collect::<PyResult<_>>()?;
+        let refs: Vec<&[u8]> = subjects.iter().map(Vec::as_slice).collect();
+        let report = py
+            .detach(|| {
+                self.runtime.block_on(async {
+                    if place {
+                        self.inner
+                            .place_legal_hold_many(&refs, hold_id, reason)
+                            .await
+                    } else {
+                        self.inner
+                            .release_legal_hold_many(&refs, hold_id, reason)
+                            .await
+                    }
+                })
+            })
+            .map_err(to_py)?;
+        let (mut changed, mut unchanged) = (0usize, 0usize);
+        let (mut conflicts, mut failed) = (Vec::new(), Vec::new());
+        for (i, o) in report.outcomes.iter().enumerate() {
+            match o {
+                keyshred::HoldOutcome::Changed => changed += 1,
+                keyshred::HoldOutcome::Unchanged => unchanged += 1,
+                keyshred::HoldOutcome::Conflict => conflicts.push(i),
+                keyshred::HoldOutcome::Failed(m) => failed.push((i, m.clone())),
+            }
+        }
+        let d = PyDict::new(py);
+        d.set_item("changed", changed)?;
+        d.set_item("unchanged", unchanged)?;
+        d.set_item("conflicts", conflicts)?;
+        d.set_item("failed", failed)?;
+        Ok(d)
+    }
+
     fn decrypt_any<'py>(
         &self,
         py: Python<'py>,
@@ -412,6 +514,15 @@ fn check_decrypt_args<'a>(
         ));
     }
     purpose.ok_or_else(|| to_py(SdkError::PurposeRequired))
+}
+
+fn hold_dict<'py>(py: Python<'py>, h: &keyshred::LegalHold) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("hold_id", &h.hold_id)?;
+    d.set_item("reason", &h.reason)?;
+    d.set_item("actor", &h.actor)?;
+    d.set_item("placed_at", &h.placed_at)?;
+    Ok(d)
 }
 
 /// `batch` with a boolean column appended.

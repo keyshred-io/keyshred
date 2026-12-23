@@ -4,6 +4,7 @@
 
 import datetime
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -47,7 +48,9 @@ def test_customers_example(tmp_path):
 
     agent = run(tmp_path, "agent.py")
     assert "'customer_id': 4711" in agent and "'amount': 10.5" in agent
-    assert "ada@example.com" not in agent and "b'\\x01\\x01" in agent
+    # Ciphertext starts with version and mode bytes; repr quotes vary.
+    assert "ada@example.com" not in agent
+    assert re.search(r"""b['"]\\x01\\x01""", agent), agent
     assert "GB:" in agent
 
     row = admin_row(tmp_path)

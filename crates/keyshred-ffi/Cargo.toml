@@ -22,7 +22,8 @@ doc = false
 [dependencies]
 # Renamed because this library's own crate name is also `keyshred`.
 sdk = { package = "keyshred", path = "../keyshred" }
-arrow-array.workspace = true
+# ffi: the Arrow C Data Interface, for ks_decrypt_from_metadata.
+arrow-array = { workspace = true, features = ["ffi"] }
 arrow-schema.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["time", "net"] }
