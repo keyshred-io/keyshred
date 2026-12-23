@@ -87,7 +87,9 @@ impl DevKms {
         Ok(DevKms { master })
     }
 
-    fn open(path: &Path) -> Result<Self, KmsError> {
+    /// Open an existing master key file. Fails with a not-found I/O error if
+    /// it does not exist (it is never created here).
+    pub fn open(path: &Path) -> Result<Self, KmsError> {
         let bytes = Zeroizing::new(std::fs::read(path)?);
         let mut file: KeyFile = serde_json::from_slice(&bytes)
             .map_err(|_| KmsError::Config("dev KMS key file is not valid".into()))?;

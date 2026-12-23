@@ -16,10 +16,24 @@ path = "src/main.rs"
 # `cargo doc` output does not collide.
 doc = false
 
+[features]
+# Operators work with cloud key stores, so the release binary includes every
+# backend. Build with --no-default-features for a local-only binary.
+default = ["aws", "gcp", "azure"]
+aws = ["keyshred/aws"]
+gcp = ["keyshred/gcp"]
+azure = ["keyshred/azure"]
+
 [dependencies]
 keyshred-core.workspace = true
+keyshred.workspace = true
+tokio = { workspace = true, features = ["time", "net"] }
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 hex.workspace = true
 rand_core.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true
