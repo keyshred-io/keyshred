@@ -450,3 +450,195 @@ fn audit_export_filters_and_refuses_broken_chains() {
     assert!(stderr(&forensic).contains("warning: audit log integrity check failed"));
     assert!(stderr(&forensic).contains("NOT verified"));
 }
+
+/// Run `keyshred` with `input` on standard input.
+fn keyshred_stdin(args: &[&str], input: &str) -> Output {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_keyshred"))
+        .args(args)
+        .env("USER", "test-operator")
+        .env_remove("KEYSHRED_LOCAL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn bulk_holds_from_a_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("ks");
+    let l = local(&dir);
+    assert!(keyshred(&["--local", &l, "init"]).status.success());
+    // Subject 105 already has L-17 with another reason: a conflict.
+    assert!(keyshred(&[
+        "--local", &l, "hold", "place", "105", "--id", "L-17", "--reason", "other"
+    ])
+    .status
+    .success());
+
+    // CRLF line endings, a blank line and a duplicate are fine.
+    let ids: Vec<String> = (100..110).map(|i| i.to_string()).collect();
+    let mut text = ids.join("\r\n");
+    text.push_str("\r\n\r\n101\r\n");
+    let file = tmp.path().join("matter-L-17.txt");
+    std::fs::write(&file, &text).unwrap();
+    let f = file.to_str().unwrap();
+    let place = |extra: &[&str]| {
+        let mut args = vec![
+            "--local",
+            l.as_str(),
+            "hold",
+            "place",
+            "--id",
+            "L-17",
+            "--reason",
+            "litigation",
+        ];
+        args.extend_from_slice(extra);
+        keyshred(&args)
+    };
+
+    let out = place(&["--from-file", f]);
+    assert_eq!(out.status.code(), Some(5), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("read 10 subject id(s)")
+            && stderr(&out).contains("1 duplicate(s) ignored")
+    );
+    assert!(
+        stdout(&out).contains("placed hold L-17 on 9 subject(s); 0 already had it"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(stdout(&out).contains("conflict: 1 subject(s)") && stdout(&out).contains("line(s) 6"));
+    let show = stdout(&keyshred(&["--local", &l, "hold", "show", "109"]));
+    assert!(show.contains("L-17: \"litigation\""), "{show}");
+
+    // A held subject cannot be forgotten.
+    create_keys(&dir, &[b"100"]);
+    let blocked = keyshred(&[
+        "--local",
+        &l,
+        "forget",
+        "100",
+        "--reason",
+        "erasure request",
+        "--yes",
+    ]);
+    assert_eq!(blocked.status.code(), Some(3));
+
+    // Re-running is idempotent; the conflict remains until resolved.
+    let again = place(&["--from-file", f]);
+    assert!(stdout(&again).contains("on 0 subject(s); 9 already had it"));
+
+    // Bad files change nothing.
+    let padded = tmp.path().join("padded.txt");
+    std::fs::write(&padded, "200\n 201\n").unwrap();
+    let bad = place(&["--from-file", padded.to_str().unwrap()]);
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(stderr(&bad).contains("line 2"));
+    assert!(stdout(&keyshred(&["--local", &l, "hold", "show", "200"])).contains("not on hold"));
+    let empty = tmp.path().join("empty.txt");
+    std::fs::write(&empty, "\n\n").unwrap();
+    assert_eq!(
+        place(&["--from-file", empty.to_str().unwrap()])
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
+        place(&["100", "--from-file", f]).status.code(),
+        Some(2),
+        "subject and file"
+    );
+    assert_eq!(
+        place(&[]).status.code(),
+        Some(2),
+        "neither subject nor file"
+    );
+
+    // Standard input, and hex for binary ids.
+    let piped = keyshred_stdin(
+        &[
+            "--local",
+            &l,
+            "hold",
+            "place",
+            "--id",
+            "R-3",
+            "--reason",
+            "inquiry",
+            "--from-file",
+            "-",
+            "--hex",
+        ],
+        "00ff\n0a0b\n",
+    );
+    assert!(piped.status.success(), "{}", stderr(&piped));
+    assert!(stderr(&piped).contains("from standard input"));
+    let bad_hex = keyshred_stdin(
+        &[
+            "--local",
+            &l,
+            "hold",
+            "place",
+            "--id",
+            "R-3",
+            "--reason",
+            "inquiry",
+            "--from-file",
+            "-",
+            "--hex",
+        ],
+        "00ff\nzz\n",
+    );
+    assert_eq!(bad_hex.status.code(), Some(2));
+
+    // Bulk release when the matter closes; other holds stay.
+    let release = keyshred(&[
+        "--local",
+        &l,
+        "hold",
+        "release",
+        "--id",
+        "L-17",
+        "--reason",
+        "settled",
+        "--from-file",
+        f,
+    ]);
+    assert!(release.status.success(), "{}", stderr(&release));
+    assert!(stdout(&release).contains("released hold L-17 on 10 subject(s); 0 did not have it"));
+    assert!(keyshred(&[
+        "--local",
+        &l,
+        "forget",
+        "100",
+        "--reason",
+        "erasure request",
+        "--yes"
+    ])
+    .status
+    .success());
+
+    // The audit log has counts, not subject lists.
+    let export = keyshred(&["--local", &l, "audit", "export", "--action", "hold_placed"]);
+    let bulk: Vec<serde_json::Value> = export_lines(&export)
+        .into_iter()
+        .filter(|e| e.get("subjects").is_some())
+        .collect();
+    assert_eq!(bulk[0]["outcome"], "bulk_started");
+    assert_eq!(bulk[0]["subjects"], 10);
+    assert_eq!(
+        bulk[1]["outcome"],
+        "bulk_done: changed 9, unchanged 0, conflicts 1, failed 0"
+    );
+}

@@ -40,7 +40,7 @@ mod policy;
 
 pub use audit::{Action, AuditLog, AuditRecord, AuditSummary, LegalHold, MAX_HOLDS_PER_SUBJECT};
 pub use certificate::{ErasureCertificate, ErasureOutcome};
-pub use client::{Client, Decrypted, InitReport};
+pub use client::{BulkHoldReport, Client, Decrypted, HoldOutcome, InitReport};
 pub use columns::{ENCRYPTION_V1, META_ENCRYPTION, META_ORIGINAL_TYPE, META_SUBJECT, META_TABLE};
 pub use config::ClientConfig;
 pub use policy::{looks_like_sad, Policy, TablePolicy};

@@ -37,6 +37,62 @@ pub struct Decrypted {
     pub erased: BooleanArray,
 }
 
+/// How many legal-hold updates a bulk operation runs at once.
+const BULK_HOLD_CONCURRENCY: usize = 16;
+
+/// What happened to one subject in a bulk hold operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HoldOutcome {
+    /// The hold was placed (or released).
+    Changed,
+    /// Nothing to do: the subject already had this hold with the same reason
+    /// (placing), or did not have it (releasing).
+    Unchanged,
+    /// The subject already has this hold id with a different reason.
+    Conflict,
+    /// The update failed; running the operation again retries it. The
+    /// message never contains the subject id.
+    Failed(String),
+}
+
+/// The result of [`Client::place_legal_hold_many`] or
+/// [`Client::release_legal_hold_many`]: one outcome per input subject, in
+/// input order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BulkHoldReport {
+    /// One outcome per subject, in the order given.
+    pub outcomes: Vec<HoldOutcome>,
+}
+
+impl BulkHoldReport {
+    /// Number of subjects with the given kind of outcome (for `Failed`, any
+    /// message matches).
+    pub fn count(&self, kind: &HoldOutcome) -> usize {
+        self.outcomes
+            .iter()
+            .filter(|o| std::mem::discriminant(*o) == std::mem::discriminant(kind))
+            .count()
+    }
+
+    /// Whether every subject ended in the intended state (changed or
+    /// unchanged).
+    pub fn is_complete(&self) -> bool {
+        self.outcomes
+            .iter()
+            .all(|o| matches!(o, HoldOutcome::Changed | HoldOutcome::Unchanged))
+    }
+
+    fn summary(&self) -> String {
+        format!(
+            "changed {}, unchanged {}, conflicts {}, failed {}",
+            self.count(&HoldOutcome::Changed),
+            self.count(&HoldOutcome::Unchanged),
+            self.count(&HoldOutcome::Conflict),
+            self.count(&HoldOutcome::Failed(String::new())),
+        )
+    }
+}
+
 /// What [`Client::init`] found and did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InitReport {
@@ -614,6 +670,114 @@ impl Client {
                 .await?;
         }
         Ok(released)
+    }
+
+    /// Place legal hold `hold_id` on many subjects, for example everyone a
+    /// legal matter covers. Same rules as [`Client::place_legal_hold`] for
+    /// each subject; up to 16 run at once.
+    ///
+    /// Each subject succeeds or fails on its own, and placing is idempotent,
+    /// so running the same call again after a partial failure completes it.
+    /// The audit log gets two entries: one before any hold is placed
+    /// (`outcome` `bulk_started`, `subjects` = number requested) and one
+    /// with the counts when done, so an interrupted run is still visible.
+    /// Per-subject details are in each subject's hold file: as for batch
+    /// encryption, the log records counts, not subject lists.
+    pub async fn place_legal_hold_many(
+        &self,
+        subjects: &[&[u8]],
+        hold_id: &str,
+        reason: &str,
+    ) -> Result<BulkHoldReport, Error> {
+        self.bulk_hold(subjects, hold_id, reason, true).await
+    }
+
+    /// Release legal hold `hold_id` on many subjects, for example when a
+    /// matter closes. Other holds on each subject stay. Same audit entries
+    /// and retry behaviour as [`Client::place_legal_hold_many`].
+    pub async fn release_legal_hold_many(
+        &self,
+        subjects: &[&[u8]],
+        hold_id: &str,
+        reason: &str,
+    ) -> Result<BulkHoldReport, Error> {
+        self.bulk_hold(subjects, hold_id, reason, false).await
+    }
+
+    async fn bulk_hold(
+        &self,
+        subjects: &[&[u8]],
+        hold_id: &str,
+        reason: &str,
+        place: bool,
+    ) -> Result<BulkHoldReport, Error> {
+        use futures_util::stream::{self, StreamExt};
+        check_hold_id(hold_id)?;
+        check_hold_reason(reason)?;
+        let action = if place {
+            Action::HoldPlaced
+        } else {
+            Action::HoldReleased
+        };
+        let event = |outcome: String| AuditEvent {
+            actor: self.actor.clone(),
+            action: Some(action),
+            subjects: Some(subjects.len() as u64),
+            purpose: Some(reason.into()),
+            outcome: Some(outcome),
+            hold_ids: Some(vec![hold_id.into()]),
+            ..AuditEvent::default()
+        };
+        self.audit.append(event("bulk_started".into())).await?;
+
+        let placed_at = crate::audit::now().1;
+        let mut indexed: Vec<(usize, HoldOutcome)> = stream::iter(subjects.iter().enumerate())
+            .map(|(i, subject)| {
+                let placed_at = placed_at.clone();
+                async move {
+                    let hash = self.audit.subject_hash(subject);
+                    let result = if place {
+                        let hold = LegalHold {
+                            hold_id: hold_id.into(),
+                            reason: reason.into(),
+                            actor: self.actor.clone(),
+                            placed_at,
+                        };
+                        self.audit.add_hold(&hash, &hold).await.map(|added| {
+                            if added == HoldAdded::Added {
+                                HoldOutcome::Changed
+                            } else {
+                                HoldOutcome::Unchanged
+                            }
+                        })
+                    } else {
+                        self.audit.remove_hold(&hash, hold_id).await.map(|r| {
+                            if r.is_some() {
+                                HoldOutcome::Changed
+                            } else {
+                                HoldOutcome::Unchanged
+                            }
+                        })
+                    };
+                    let outcome = match result {
+                        Ok(o) => o,
+                        Err(Error::HoldConflict { .. }) => HoldOutcome::Conflict,
+                        Err(e) => HoldOutcome::Failed(e.to_string()),
+                    };
+                    (i, outcome)
+                }
+            })
+            .buffer_unordered(BULK_HOLD_CONCURRENCY)
+            .collect()
+            .await;
+        indexed.sort_by_key(|(i, _)| *i);
+        let report = BulkHoldReport {
+            outcomes: indexed.into_iter().map(|(_, o)| o).collect(),
+        };
+        self.audit
+            .append(event(format!("bulk_done: {}", report.summary())))
+            .await?;
+        Ok(report)
     }
 
     /// A subject's legal holds, sorted by hold id (empty if none). Reading
