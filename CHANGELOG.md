@@ -31,9 +31,15 @@ stated purpose, and `forget` erases a subject without rewriting files.
   `--json` for monitoring). Configured by flags, `KEYSHRED_*` environment
   variables, or `--local DIR`. Exit codes 3 (legal hold) and 4 (audit
   integrity).
-- `keyshred hold place | release | show`: legal holds from the command
-  line. Placing a hold with a different reason is refused unless
-  `--replace` is given, because a subject has one hold at a time.
+- **Several legal holds per subject**, one per legal matter, identified by
+  an operator-chosen hold id and released separately; `forget` refuses
+  while any remains and names the blocking holds. One file per subject
+  (`v1/holds/<subject_hash>.json`), specified in
+  [docs/spec/legal-holds.md](docs/spec/legal-holds.md). Audit entries gain
+  an optional `hold_ids` field. Holds in the pre-release single-file format
+  (`v1/holds.json`) make opening the audit log fail instead of being
+  ignored.
+- `keyshred hold place | release --id <hold id>` and `hold show`.
 - `keyshred audit export`: JSON Lines export of the audit log (no personal
   data), verified first; `--after SEQ`, `--action`, `--output`,
   `--unverified`. Rust SDK: `keyshred::read_audit(location, verify)`.
@@ -57,6 +63,12 @@ stated purpose, and `forget` erases a subject without rewriting files.
 
 - A broken audit-log hash chain is reported as `Error::AuditIntegrity`
   instead of `Error::Audit`.
+- **Legal-hold API (breaking):** `place_legal_hold(subject, hold_id,
+  reason)`, `release_legal_hold(subject, hold_id, reason)` (returns the
+  released hold, or `None`) and new `legal_holds(subject)`, in Rust and
+  Python; `ks_legal_hold_place` and `ks_legal_hold_release` take a hold id.
+  `Error::OnLegalHold` carries the blocking hold ids; new
+  `Error::HoldConflict` and `Error::InvalidHold`.
 - `DevKms::open` is public.
 
 - `encrypt` refuses to add columns to a batch whose KeyShred metadata names

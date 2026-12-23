@@ -43,7 +43,7 @@ purpose, and one customer is erased.
 | [`examples/customers`](examples/customers) | End-to-end sample: encrypt at ingest, what an AI agent sees, audited admin access, erasure (tested in CI) |
 | [`crates/keyshred-ffi`](crates/keyshred-ffi) | C interface: `libkeyshred.a` and [`keyshred.h`](crates/keyshred-ffi/include/keyshred.h) |
 | [`crates/keyshred-cli`](crates/keyshred-cli) | The `keyshred` operator command: `init` (create and check stores), `forget` (erase a subject, print the certificate), `hold place/release/show`, `audit verify`, `audit export`. See [docs/cli.md](docs/cli.md) |
-| [`docs/spec/encryption-format.md`](docs/spec/encryption-format.md), [`docs/spec/key-store-format.md`](docs/spec/key-store-format.md) | Byte-level formats of encrypted values and of the key store: the contract between implementations |
+| [`docs/spec/encryption-format.md`](docs/spec/encryption-format.md), [`docs/spec/key-store-format.md`](docs/spec/key-store-format.md), [`docs/spec/legal-holds.md`](docs/spec/legal-holds.md) | Formats of encrypted values, the key store and legal holds: the contract between implementations |
 | [`testdata/`](testdata) | Test vectors every implementation must reproduce |
 | [`docs/threat-model.md`](docs/threat-model.md), [`docs/architecture.md`](docs/architecture.md) | Architecture (target design) and threat model |
 | [`migrations/`](migrations) | Schema for the optional Postgres key-store backend |
