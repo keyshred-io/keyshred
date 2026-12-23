@@ -8,7 +8,7 @@ SDK as the Python package and works on the same stores.
 |---|---|
 | `keyshred init` | Create the key store and audit log if missing, and check storage and KMS |
 | `keyshred forget <subject> --reason <text>` | Erase a data subject and print the erasure certificate |
-| `keyshred hold place / release / show <subject>` | Keep a subject's data while a legal matter is open |
+| `keyshred hold place / release / show <subject>` | Legal holds: keep a subject's data while legal matters are open |
 | `keyshred audit verify` | Check the audit log's hash chain |
 | `keyshred audit export` | Export audit entries as JSON Lines |
 | `keyshred version`, `selftest` | Version, and a check of this build against the test vectors |
@@ -114,33 +114,48 @@ recoverable until they expire: see the
 
 ## `keyshred hold`
 
-A legal hold keeps a subject's data, for example during litigation or a
-regulator's investigation, even if an erasure request arrives. `forget`
-refuses a subject on hold (exit code 3) and records the refusal.
+A legal hold keeps a subject's data while a legal matter is open, for example
+litigation, a regulator's inquiry or a fraud investigation, even if an
+erasure request arrives. A subject can have several holds, one per matter.
+`forget` refuses the subject while any hold remains (exit code 3), and
+records the refusal with the ids of the blocking holds.
 
 ```
-$ keyshred hold place 4711 --reason "litigation L-17"
-hold placed on subject 4711; forget will refuse it until released
+$ keyshred hold place 4711 --id L-17 --reason "litigation hold"
+hold L-17 placed on subject 4711
+subject 4711 has 1 hold(s); forget refuses it until all are released
+$ keyshred hold place 4711 --id ICO-2026-0042 --reason "regulator inquiry"
 $ keyshred hold show 4711
-subject 4711 is on hold: "litigation L-17" (placed by cli:jane at 2026-12-22T21:40:02Z)
-$ keyshred hold release 4711 --reason "L-17 closed"
-hold on subject 4711 released; it was "litigation L-17" (placed by cli:jane at …)
+subject 4711 has 2 hold(s):
+  ICO-2026-0042: "regulator inquiry" (placed by cli:jane at 2026-12-22T21:41:10Z)
+  L-17: "litigation hold" (placed by cli:jane at 2026-12-22T21:40:02Z)
+$ keyshred hold release 4711 --id L-17 --reason "L-17 settled"
+released hold L-17: "litigation hold" (placed by cli:jane at …)
+subject 4711 is still on hold: ICO-2026-0042
 ```
 
-- `--reason` is required for `place` and `release`, and both are recorded in
-  the audit log. `show` changes nothing and is not recorded.
-- **A subject has one hold at a time.** Placing a hold with the same reason
-  again changes nothing. Placing one with a different reason is refused,
-  and the existing hold is shown, unless you pass `--replace`. Releasing a
-  replaced hold releases it for every matter, so when two matters cover the
-  same person, keep a single hold until both are closed. (Several holds per
-  subject are planned.)
-- Releasing a subject that is not on hold is not an error.
-- Holds are stored with the audit log under the pseudonymous subject hash,
-  never the subject id. `--hex` works as for `forget`.
+- **`--id`** is the hold id: use the legal matter's reference. It can be up to
+  128 bytes, is case-sensitive, and is unique per subject. Using the same
+  id on many subjects puts them all under one matter.
+- **`--reason`** is required for `place` and `release` (up to 1024 bytes),
+  and both are recorded in the audit log with the hold id. `show` changes
+  nothing and is not recorded.
+- **Hold ids and reasons are stored and logged in the clear.** Never put
+  personal data in them: write `L-17`, not `Smith v Acme`.
+- Placing a hold id again with the same reason changes nothing. Placing it
+  with a **different** reason is refused (exit code 2): release it and place
+  it again, so the audit log shows both steps.
+- Releasing a hold the subject does not have changes nothing and is not an
+  error. Other holds on the subject stay in force.
+- Holds are stored under the pseudonymous subject hash, never the subject
+  id, one small file per subject ([format](spec/legal-holds.md)). `--hex`
+  works as for `forget`.
 
-Retention schedules that erase or keep data automatically are planned; until
-then, run `hold` and `forget` from your case-management process.
+Place a hold before passing a subject to erasure processing: a hold placed
+while a `forget` is already running may not stop it. Listing every subject
+under one hold id, and placing a hold on many subjects in one command, are
+planned. Until then, keep the list of subjects for each matter in your
+case-management system.
 
 ## `keyshred audit verify`
 
@@ -196,7 +211,7 @@ export can go to a SIEM, a data protection officer or an auditor.
 |---|---|
 | 0 | Success |
 | 1 | Error (storage, KMS, configuration, no store at this location) |
-| 2 | Usage error, confirmation refused or missing, or a hold would be replaced without `--replace` |
+| 2 | Usage error, confirmation refused or missing, invalid hold id, or a hold id reused with a different reason |
 | 3 | `forget` refused: the subject is on legal hold |
 | 4 | `audit verify` or `audit export`: the audit log was altered, reordered or truncated |
 

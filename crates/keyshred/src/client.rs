@@ -3,7 +3,9 @@
 
 //! The KeyShred client: encrypt, decrypt, forget and legal holds.
 
-use crate::audit::{Action, AuditEvent, AuditLog, LegalHold};
+use crate::audit::{
+    check_hold_id, check_hold_reason, Action, AuditEvent, AuditLog, HoldAdded, LegalHold,
+};
 use crate::certificate::{
     ErasureCertificate, ErasureOutcome, STATEMENT_DESTROYED, STATEMENT_NO_KEY,
 };
@@ -475,7 +477,7 @@ impl Client {
     ///
     /// `reason` (for example an erasure-request reference) is recorded in the
     /// audit log and the certificate; it must not be empty. Returns
-    /// [`Error::OnLegalHold`] if the subject is on hold.
+    /// [`Error::OnLegalHold`], naming the holds, while the subject has any.
     pub async fn forget(
         &self,
         subject_id: &[u8],
@@ -485,7 +487,9 @@ impl Client {
             return Err(Error::ReasonRequired);
         }
         let subject_hash = self.audit.subject_hash(subject_id);
-        if self.audit.legal_hold(&subject_hash).await?.is_some() {
+        let holds = self.audit.legal_holds(&subject_hash).await?;
+        if !holds.is_empty() {
+            let hold_ids: Vec<String> = holds.into_iter().map(|h| h.hold_id).collect();
             self.audit
                 .append(AuditEvent {
                     actor: self.actor.clone(),
@@ -493,10 +497,11 @@ impl Client {
                     subject_hash: Some(subject_hash),
                     purpose: Some(reason.into()),
                     outcome: Some("on_legal_hold".into()),
+                    hold_ids: Some(hold_ids.clone()),
                     ..AuditEvent::default()
                 })
                 .await?;
-            return Err(Error::OnLegalHold);
+            return Err(Error::OnLegalHold { hold_ids });
         }
 
         let (outcome, key_id): (ErasureOutcome, Option<KeyId>) =
@@ -544,52 +549,79 @@ impl Client {
         })
     }
 
-    /// Place a legal hold: `forget` will refuse this subject until the hold is
-    /// released. Returns `false` if an identical hold already existed.
-    pub async fn place_legal_hold(&self, subject_id: &[u8], reason: &str) -> Result<bool, Error> {
-        if reason.trim().is_empty() {
-            return Err(Error::ReasonRequired);
-        }
+    /// Place legal hold `hold_id` (normally the legal matter's reference, such
+    /// as `L-17`) on a subject: `forget` refuses the subject while it has any
+    /// hold. A subject can have several holds, each released separately.
+    ///
+    /// Returns `false` if the subject already had this hold with the same
+    /// reason; a different reason is [`Error::HoldConflict`]. Hold ids and
+    /// reasons are logged in the clear: they must not contain personal data.
+    pub async fn place_legal_hold(
+        &self,
+        subject_id: &[u8],
+        hold_id: &str,
+        reason: &str,
+    ) -> Result<bool, Error> {
+        check_hold_id(hold_id)?;
+        check_hold_reason(reason)?;
         let subject_hash = self.audit.subject_hash(subject_id);
         let hold = LegalHold {
+            hold_id: hold_id.into(),
             reason: reason.into(),
             actor: self.actor.clone(),
             placed_at: crate::audit::now().1,
         };
-        let changed = self.audit.set_hold(&subject_hash, Some(hold)).await?;
-        if changed {
-            self.audit
-                .append(AuditEvent {
-                    actor: self.actor.clone(),
-                    action: Some(Action::HoldPlaced),
-                    subject_hash: Some(subject_hash),
-                    purpose: Some(reason.into()),
-                    ..AuditEvent::default()
-                })
-                .await?;
+        if self.audit.add_hold(&subject_hash, &hold).await? == HoldAdded::AlreadyPresent {
+            return Ok(false);
         }
-        Ok(changed)
+        self.audit
+            .append(AuditEvent {
+                actor: self.actor.clone(),
+                action: Some(Action::HoldPlaced),
+                subject_hash: Some(subject_hash),
+                purpose: Some(reason.into()),
+                hold_ids: Some(vec![hold_id.into()]),
+                ..AuditEvent::default()
+            })
+            .await?;
+        Ok(true)
     }
 
-    /// Release a legal hold. Returns `false` if there was none.
-    pub async fn release_legal_hold(&self, subject_id: &[u8], reason: &str) -> Result<bool, Error> {
-        if reason.trim().is_empty() {
-            return Err(Error::ReasonRequired);
-        }
+    /// Release legal hold `hold_id` on a subject. `reason` (for example
+    /// "case L-17 closed") is recorded in the audit log. Returns the released
+    /// hold, or `None` if the subject did not have it. Other holds on the
+    /// subject stay in place.
+    pub async fn release_legal_hold(
+        &self,
+        subject_id: &[u8],
+        hold_id: &str,
+        reason: &str,
+    ) -> Result<Option<LegalHold>, Error> {
+        check_hold_id(hold_id)?;
+        check_hold_reason(reason)?;
         let subject_hash = self.audit.subject_hash(subject_id);
-        let changed = self.audit.set_hold(&subject_hash, None).await?;
-        if changed {
+        let released = self.audit.remove_hold(&subject_hash, hold_id).await?;
+        if released.is_some() {
             self.audit
                 .append(AuditEvent {
                     actor: self.actor.clone(),
                     action: Some(Action::HoldReleased),
                     subject_hash: Some(subject_hash),
                     purpose: Some(reason.into()),
+                    hold_ids: Some(vec![hold_id.into()]),
                     ..AuditEvent::default()
                 })
                 .await?;
         }
-        Ok(changed)
+        Ok(released)
+    }
+
+    /// A subject's legal holds, sorted by hold id (empty if none). Reading
+    /// holds is not recorded in the audit log.
+    pub async fn legal_holds(&self, subject_id: &[u8]) -> Result<Vec<LegalHold>, Error> {
+        self.audit
+            .legal_holds(&self.audit.subject_hash(subject_id))
+            .await
     }
 
     /// Keys for the distinct subjects in `subjects`, keyed by subject id.

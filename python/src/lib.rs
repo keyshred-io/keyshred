@@ -55,7 +55,10 @@ fn to_py(err: SdkError) -> PyErr {
             PolicyError::new_err(msg)
         }
         SdkError::Integrity { .. } | SdkError::AuditIntegrity(_) => IntegrityError::new_err(msg),
-        SdkError::OnLegalHold => LegalHoldError::new_err(msg),
+        SdkError::OnLegalHold { .. } | SdkError::HoldConflict { .. } => {
+            LegalHoldError::new_err(msg)
+        }
+        SdkError::InvalidHold(_) => PyValueError::new_err(msg),
         SdkError::PurposeRequired | SdkError::ReasonRequired => PyValueError::new_err(msg),
         _ => KeyShredError::new_err(msg),
     }
@@ -314,37 +317,60 @@ impl Client {
         py.import("json")?.call_method1("loads", (cert.to_json(),))
     }
 
-    /// Place a legal hold; `forget` refuses the subject until it is released.
-    /// Returns False if an identical hold already existed.
-    #[pyo3(signature = (subject_id, reason))]
+    /// Place legal hold `hold_id` (the legal matter's reference, such as
+    /// "L-17") on a subject. `forget` refuses the subject while it has any
+    /// hold; each hold is released separately. Returns False if the subject
+    /// already had this hold with the same reason; a different reason raises
+    /// LegalHoldError. Hold ids and reasons are logged: no personal data.
+    #[pyo3(signature = (subject_id, hold_id, reason))]
     fn place_legal_hold(
         &self,
         py: Python<'_>,
         subject_id: &Bound<'_, PyAny>,
+        hold_id: &str,
         reason: &str,
     ) -> PyResult<bool> {
         let subject = subject_bytes(subject_id)?;
         py.detach(|| {
             self.runtime
-                .block_on(self.inner.place_legal_hold(&subject, reason))
+                .block_on(self.inner.place_legal_hold(&subject, hold_id, reason))
         })
         .map_err(to_py)
     }
 
-    /// Release a legal hold. Returns False if there was none.
-    #[pyo3(signature = (subject_id, reason))]
-    fn release_legal_hold(
+    /// Release legal hold `hold_id` on a subject; other holds stay. Returns
+    /// the released hold as a dict, or None if the subject did not have it.
+    #[pyo3(signature = (subject_id, hold_id, reason))]
+    fn release_legal_hold<'py>(
         &self,
-        py: Python<'_>,
-        subject_id: &Bound<'_, PyAny>,
+        py: Python<'py>,
+        subject_id: &Bound<'py, PyAny>,
+        hold_id: &str,
         reason: &str,
-    ) -> PyResult<bool> {
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
         let subject = subject_bytes(subject_id)?;
-        py.detach(|| {
-            self.runtime
-                .block_on(self.inner.release_legal_hold(&subject, reason))
-        })
-        .map_err(to_py)
+        let released = py
+            .detach(|| {
+                self.runtime
+                    .block_on(self.inner.release_legal_hold(&subject, hold_id, reason))
+            })
+            .map_err(to_py)?;
+        released.map(|h| hold_dict(py, &h)).transpose()
+    }
+
+    /// A subject's legal holds, sorted by hold id, as dicts with hold_id,
+    /// reason, actor and placed_at (empty if none).
+    #[pyo3(signature = (subject_id))]
+    fn legal_holds<'py>(
+        &self,
+        py: Python<'py>,
+        subject_id: &Bound<'py, PyAny>,
+    ) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        let subject = subject_bytes(subject_id)?;
+        let holds = py
+            .detach(|| self.runtime.block_on(self.inner.legal_holds(&subject)))
+            .map_err(to_py)?;
+        holds.iter().map(|h| hold_dict(py, h)).collect()
     }
 
     /// Check the audit log's hash chain; returns the number of entries.
@@ -412,6 +438,15 @@ fn check_decrypt_args<'a>(
         ));
     }
     purpose.ok_or_else(|| to_py(SdkError::PurposeRequired))
+}
+
+fn hold_dict<'py>(py: Python<'py>, h: &keyshred::LegalHold) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("hold_id", &h.hold_id)?;
+    d.set_item("reason", &h.reason)?;
+    d.set_item("actor", &h.actor)?;
+    d.set_item("placed_at", &h.placed_at)?;
+    Ok(d)
 }
 
 /// `batch` with a boolean column appended.

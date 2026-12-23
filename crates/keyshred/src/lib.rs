@@ -38,7 +38,7 @@ mod columns;
 mod config;
 mod policy;
 
-pub use audit::{Action, AuditLog, AuditRecord, AuditSummary, LegalHold};
+pub use audit::{Action, AuditLog, AuditRecord, AuditSummary, LegalHold, MAX_HOLDS_PER_SUBJECT};
 pub use certificate::{ErasureCertificate, ErasureOutcome};
 pub use client::{Client, Decrypted, InitReport};
 pub use columns::{ENCRYPTION_V1, META_ENCRYPTION, META_ORIGINAL_TYPE, META_SUBJECT, META_TABLE};
@@ -117,8 +117,21 @@ pub enum Error {
     #[error("a reason is required")]
     ReasonRequired,
     /// The subject is on legal hold, so its key was not destroyed.
-    #[error("the subject is on legal hold; release the hold before forgetting")]
-    OnLegalHold,
+    #[error("the subject is on legal hold ({}); release every hold before forgetting", hold_ids.join(", "))]
+    OnLegalHold {
+        /// The holds that blocked the erasure, sorted.
+        hold_ids: Vec<String>,
+    },
+    /// The subject already has a hold with this id but a different reason.
+    /// Release it and place it again to change the reason.
+    #[error("the subject already has hold '{hold_id}' with a different reason; release it first to change the reason")]
+    HoldConflict {
+        /// The hold id.
+        hold_id: String,
+    },
+    /// A hold id or reason is invalid, or a subject has too many holds.
+    #[error("invalid legal hold: {0}")]
+    InvalidHold(String),
     /// The audit log could not be read or written.
     #[error("audit log error: {0}")]
     Audit(String),
