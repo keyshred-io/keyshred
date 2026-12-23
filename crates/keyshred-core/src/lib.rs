@@ -153,7 +153,7 @@ pub fn encrypt_with_nonce(
     let aad = build_aad(ctx, FORMAT_VERSION, MODE_RANDOMIZED, key_id);
     let sealed = cipher
         .encrypt(
-            Nonce::from_slice(nonce),
+            &Nonce::from(*nonce),
             Payload {
                 msg: plaintext,
                 aad: &aad,
@@ -194,12 +194,15 @@ fn check_header(ciphertext: &[u8]) -> Result<(), Error> {
 /// Decrypt one value. Fails if the key, the context or any byte is wrong.
 pub fn decrypt(dek: &Dek, ctx: &Context<'_>, ciphertext: &[u8]) -> Result<Vec<u8>, Error> {
     let id = key_id(ciphertext)?;
-    let nonce = &ciphertext[2 + KEY_ID_LEN..HEADER_LEN];
+    // check_header guarantees the length; a mismatch is still only the
+    // generic authentication error.
+    let nonce = Nonce::try_from(&ciphertext[2 + KEY_ID_LEN..HEADER_LEN])
+        .map_err(|_| Error::AuthenticationFailed)?;
     let aad = build_aad(ctx, ciphertext[0], ciphertext[1], &id);
     let cipher = Aes256Gcm::new_from_slice(dek.as_bytes()).expect("DEK is 32 bytes");
     cipher
         .decrypt(
-            Nonce::from_slice(nonce),
+            &nonce,
             Payload {
                 msg: &ciphertext[HEADER_LEN..],
                 aad: &aad,

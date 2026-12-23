@@ -91,6 +91,10 @@ stated purpose, and `forget` erases a subject without rewriting files.
 
 ### Changed
 
+- Crypto dependencies upgraded together to the current RustCrypto
+  generation: `aes-gcm` 0.11, `sha2` 0.11, `hmac` 0.13. No change to any
+  byte on disk: the format and shard test vectors pass unchanged, and a
+  new RFC 4231 known-answer test pins the HMAC behind subject hashes.
 - A broken audit-log hash chain is reported as `Error::AuditIntegrity`
   instead of `Error::Audit`.
 - **Legal-hold API (breaking):** `place_legal_hold(subject, hold_id,

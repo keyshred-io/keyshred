@@ -16,6 +16,7 @@
 //! key can test whether a given subject appears.
 
 use crate::Error;
+use hmac::digest::KeyInit;
 use hmac::{Hmac, Mac};
 use keyshred_core::secret::SecretKey;
 use keyshred_kms::Kms;
@@ -490,11 +491,7 @@ impl AuditLog {
     /// Pseudonymous hash of a subject id:
     /// `HMAC-SHA256(audit_key, "keyshred/subject/v1" || subject_id)`, hex.
     pub fn subject_hash(&self, subject_id: &[u8]) -> String {
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(self.audit_key.as_bytes())
-            .expect("HMAC accepts any key length");
-        mac.update(SUBJECT_LABEL);
-        mac.update(subject_id);
-        hex::encode(mac.finalize().into_bytes())
+        hmac_sha256_hex(self.audit_key.as_bytes(), &[SUBJECT_LABEL, subject_id])
     }
 
     async fn get_json<T: for<'de> Deserialize<'de>>(
@@ -717,9 +714,34 @@ impl AuditLog {
     }
 }
 
+/// HMAC-SHA256 over the concatenation of `parts`, lower-case hex.
+fn hmac_sha256_hex(key: &[u8], parts: &[&[u8]]) -> String {
+    let mut mac =
+        <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("HMAC accepts any key length");
+    for part in parts {
+        mac.update(part);
+    }
+    hex::encode(mac.finalize().into_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::rfc3339;
+
+    /// Subject hashes key every hold file and audit entry, so a dependency
+    /// upgrade must not change them: RFC 4231 test cases 1 and 2, the
+    /// second split as subject_hash splits label and subject id.
+    #[test]
+    fn hmac_sha256_known_answers() {
+        assert_eq!(
+            super::hmac_sha256_hex(&[0x0b; 20], &[b"Hi There"]),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        assert_eq!(
+            super::hmac_sha256_hex(b"Jefe", &[b"what do ya want ", b"for nothing?"]),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+    }
 
     #[test]
     fn formats_rfc3339() {
