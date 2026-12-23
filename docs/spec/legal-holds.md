@@ -95,6 +95,16 @@ optional field:
 |---|---|
 | `hold_ids` | `hold_placed`, `hold_released`: the one hold id. `forget_refused`: every hold id that blocked the erasure, sorted |
 
+Bulk placement and release (one hold id on many subjects in one call) write
+no per-subject entries. They write two `hold_placed` or `hold_released`
+entries carrying `hold_ids`, the reason as `purpose`, and `subjects` (the
+number of subject ids requested): first with `outcome` `bulk_started`,
+before any hold file changes, then with `outcome`
+`bulk_done: changed C, unchanged U, conflicts K, failed F`. A
+`bulk_started` entry without a matching `bulk_done` marks an interrupted
+run. Each subject is updated independently by the procedure in section 3,
+so a bulk run and single-subject changes can run at the same time.
+
 The field is omitted when absent. Entries written before it existed serialise
 exactly as before, so their hashes, and the hash chain, are unchanged.
 
@@ -116,5 +126,6 @@ could be erased unlawfully.
 - **Listing every subject under a hold id** needs a list operation, which the
   storage interface does not have yet. Until it does, keep the list of
   subjects for a matter in the case-management system that placed the holds.
-- **Bulk placement** (one hold id on many subjects in one call) is planned.
-  Per-subject files let it run in parallel without conflicts.
+- **Bulk runs are not atomic.** Each subject succeeds or fails on its own
+  and the caller gets a per-subject outcome. Placing and releasing are
+  idempotent, so repeating the same run completes it.

@@ -1670,6 +1670,7 @@ dependencies = [
  "arrow-array",
  "arrow-schema",
  "async-trait",
+ "futures-util",
  "hex",
  "hmac 0.12.1",
  "keyshred-core",

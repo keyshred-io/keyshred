@@ -152,10 +152,48 @@ subject 4711 is still on hold: ICO-2026-0042
   works as for `forget`.
 
 Place a hold before passing a subject to erasure processing: a hold placed
-while a `forget` is already running may not stop it. Listing every subject
-under one hold id, and placing a hold on many subjects in one command, are
-planned. Until then, keep the list of subjects for each matter in your
-case-management system.
+while a `forget` is already running may not stop it.
+
+### Many subjects at once
+
+A matter usually covers many people. `--from-file` places or releases one
+hold id on every subject listed in a file, one subject id per line (`-`
+reads standard input):
+
+```
+$ keyshred hold place --id L-17 --reason "litigation hold" --from-file l17-subjects.txt
+read 10000 subject id(s) from l17-subjects.txt
+placed hold L-17 on 10000 subject(s); 0 already had it
+$ keyshred hold release --id L-17 --reason "L-17 settled" --from-file l17-subjects.txt
+read 10000 subject id(s) from l17-subjects.txt
+released hold L-17 on 10000 subject(s); 0 did not have it
+```
+
+- **The whole file is checked before anything changes.** Blank lines are
+  skipped and duplicates are ignored (and counted). A line with leading or
+  trailing spaces or tabs, or invalid hex with `--hex`, is refused with its
+  line number (exit code 2), because a subject id is matched byte for byte
+  and ` 4711` is not `4711`.
+- **Each subject succeeds or fails on its own**; up to 16 are written at
+  once. Subjects that already have the hold with a different reason are
+  reported as conflicts, and storage errors as failures, both by line
+  number. Either gives exit code 5, while every other subject in the file
+  has been changed.
+- **Running the same command again is safe** and completes a partial run:
+  subjects that already have the hold (or, for `release`, no longer have
+  it) are left unchanged.
+- **Audit:** two entries per run, both carrying the hold id and reason: one
+  before any change (`outcome` `bulk_started`, `subjects` = the number of
+  subject ids), so an interrupted run is visible, and one with the counts
+  when done (`bulk_done: changed …, unchanged …, conflicts …, failed …`).
+  As for encryption, the log records counts, not lists of subjects; each
+  subject's hold file records the hold itself.
+- **Keep the subject file.** It contains subject ids, which may be personal
+  data, so store it with the matter in your case-management system, not in
+  a shared folder. KeyShred cannot yet list every subject under a hold id.
+
+About 10,000 subjects take a few seconds on a local folder; on object
+storage, expect each subject to cost one read and one conditional write.
 
 ## `keyshred audit verify`
 
@@ -214,6 +252,7 @@ export can go to a SIEM, a data protection officer or an auditor.
 | 2 | Usage error, confirmation refused or missing, invalid hold id, or a hold id reused with a different reason |
 | 3 | `forget` refused: the subject is on legal hold |
 | 4 | `audit verify` or `audit export`: the audit log was altered, reordered or truncated |
+| 5 | `hold --from-file`: some subjects failed or conflict; every other subject was changed. Run the same command again to retry |
 
 ## Permissions each command needs
 

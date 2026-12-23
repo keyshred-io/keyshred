@@ -26,7 +26,8 @@ Exit codes:
   1  error
   2  usage error, confirmation refused, or a hold id reused with another reason
   3  forget refused: the subject is on legal hold
-  4  audit log integrity check failed (verify, export)";
+  4  audit log integrity check failed (verify, export)
+  5  bulk hold: some subjects failed or conflict; the rest succeeded";
 
 #[derive(Parser)]
 #[command(
@@ -128,16 +129,33 @@ struct Subject {
     hex: bool,
 }
 
+/// One subject, or many from a file, for hold place and release.
+#[derive(Args)]
+struct Subjects {
+    /// The subject id, as in the subject column (for example 4711)
+    #[arg(required_unless_present = "from_file")]
+    subject: Option<String>,
+    /// Read subject ids from a file instead, one per line ("-" for standard
+    /// input). Only line endings are removed; blank lines are skipped
+    #[arg(long, value_name = "FILE", conflicts_with = "subject")]
+    from_file: Option<PathBuf>,
+    /// The subject ids are hex (for binary subject columns)
+    #[arg(long)]
+    hex: bool,
+}
+
 #[derive(Subcommand)]
 enum HoldCommand {
     /// Place a legal hold: forget refuses the subject while it has any hold
     ///
     /// A subject can have several holds, one per legal matter, each released
-    /// separately. Hold ids and reasons are logged in the clear: use a matter
-    /// reference, never a person's name.
+    /// separately. With --from-file, the hold is placed on every subject in
+    /// the file; running the same command again completes a partial run.
+    /// Hold ids and reasons are logged in the clear: use a matter reference,
+    /// never a person's name.
     Place {
         #[command(flatten)]
-        subject: Subject,
+        subjects: Subjects,
         /// Hold id: the legal matter's reference (for example L-17)
         #[arg(long = "id", value_name = "HOLD_ID")]
         hold_id: String,
@@ -146,9 +164,11 @@ enum HoldCommand {
         reason: String,
     },
     /// Release one legal hold; the subject's other holds stay in force
+    ///
+    /// With --from-file, the hold is released on every subject in the file.
     Release {
         #[command(flatten)]
-        subject: Subject,
+        subjects: Subjects,
         /// Hold id to release
         #[arg(long = "id", value_name = "HOLD_ID")]
         hold_id: String,
@@ -228,15 +248,27 @@ fn run(cli: Cli) -> Result<(), Failure> {
         } => ops::forget(loc, subject, *hex, reason, *yes, output.as_ref()),
         Command::Hold { command } => match command {
             HoldCommand::Place {
-                subject,
+                subjects,
                 hold_id,
                 reason,
-            } => ops::hold_place(loc, &subject.subject, subject.hex, hold_id, reason),
+            } => match (&subjects.subject, &subjects.from_file) {
+                (Some(one), _) => ops::hold_place(loc, one, subjects.hex, hold_id, reason),
+                (None, Some(file)) => {
+                    ops::hold_bulk(loc, file, subjects.hex, hold_id, reason, true)
+                }
+                (None, None) => Err(Failure::usage("give a subject or --from-file")),
+            },
             HoldCommand::Release {
-                subject,
+                subjects,
                 hold_id,
                 reason,
-            } => ops::hold_release(loc, &subject.subject, subject.hex, hold_id, reason),
+            } => match (&subjects.subject, &subjects.from_file) {
+                (Some(one), _) => ops::hold_release(loc, one, subjects.hex, hold_id, reason),
+                (None, Some(file)) => {
+                    ops::hold_bulk(loc, file, subjects.hex, hold_id, reason, false)
+                }
+                (None, None) => Err(Failure::usage("give a subject or --from-file")),
+            },
             HoldCommand::Show { subject } => ops::hold_show(loc, &subject.subject, subject.hex),
         },
         Command::Audit {

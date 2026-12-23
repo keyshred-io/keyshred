@@ -358,6 +358,36 @@ impl Client {
         released.map(|h| hold_dict(py, &h)).transpose()
     }
 
+    /// Place legal hold `hold_id` on many subjects (an iterable of str, int or
+    /// bytes). Each subject succeeds or fails on its own; calling again with
+    /// the same arguments completes a partial run. Returns a dict with counts
+    /// "changed" and "unchanged", "conflicts" (indexes of subjects that have
+    /// the hold id with another reason) and "failed" (list of (index,
+    /// message)).
+    #[pyo3(signature = (subject_ids, hold_id, reason))]
+    fn place_legal_hold_many<'py>(
+        &self,
+        py: Python<'py>,
+        subject_ids: &Bound<'py, PyAny>,
+        hold_id: &str,
+        reason: &str,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        self.bulk_hold(py, subject_ids, hold_id, reason, true)
+    }
+
+    /// Release legal hold `hold_id` on many subjects; other holds stay. Same
+    /// result as `place_legal_hold_many` ("unchanged": did not have it).
+    #[pyo3(signature = (subject_ids, hold_id, reason))]
+    fn release_legal_hold_many<'py>(
+        &self,
+        py: Python<'py>,
+        subject_ids: &Bound<'py, PyAny>,
+        hold_id: &str,
+        reason: &str,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        self.bulk_hold(py, subject_ids, hold_id, reason, false)
+    }
+
     /// A subject's legal holds, sorted by hold id, as dicts with hold_id,
     /// reason, actor and placed_at (empty if none).
     #[pyo3(signature = (subject_id))]
@@ -391,6 +421,52 @@ impl Client {
 }
 
 impl Client {
+    fn bulk_hold<'py>(
+        &self,
+        py: Python<'py>,
+        subject_ids: &Bound<'py, PyAny>,
+        hold_id: &str,
+        reason: &str,
+        place: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let subjects: Vec<Vec<u8>> = subject_ids
+            .try_iter()?
+            .map(|item| subject_bytes(&item?))
+            .collect::<PyResult<_>>()?;
+        let refs: Vec<&[u8]> = subjects.iter().map(Vec::as_slice).collect();
+        let report = py
+            .detach(|| {
+                self.runtime.block_on(async {
+                    if place {
+                        self.inner
+                            .place_legal_hold_many(&refs, hold_id, reason)
+                            .await
+                    } else {
+                        self.inner
+                            .release_legal_hold_many(&refs, hold_id, reason)
+                            .await
+                    }
+                })
+            })
+            .map_err(to_py)?;
+        let (mut changed, mut unchanged) = (0usize, 0usize);
+        let (mut conflicts, mut failed) = (Vec::new(), Vec::new());
+        for (i, o) in report.outcomes.iter().enumerate() {
+            match o {
+                keyshred::HoldOutcome::Changed => changed += 1,
+                keyshred::HoldOutcome::Unchanged => unchanged += 1,
+                keyshred::HoldOutcome::Conflict => conflicts.push(i),
+                keyshred::HoldOutcome::Failed(m) => failed.push((i, m.clone())),
+            }
+        }
+        let d = PyDict::new(py);
+        d.set_item("changed", changed)?;
+        d.set_item("unchanged", unchanged)?;
+        d.set_item("conflicts", conflicts)?;
+        d.set_item("failed", failed)?;
+        Ok(d)
+    }
+
     fn decrypt_any<'py>(
         &self,
         py: Python<'py>,

@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 
 /// Exit code: a forget was refused because the subject is on legal hold.
 pub const EXIT_LEGAL_HOLD: u8 = 3;
+/// Exit code: a bulk hold operation completed for some subjects but not all.
+pub const EXIT_PARTIAL: u8 = 5;
 /// Exit code: the audit log failed verification (altered, reordered or
 /// missing entries).
 pub const EXIT_AUDIT_INTEGRITY: u8 = 4;
@@ -364,6 +366,144 @@ pub fn hold_release(
         println!("subject {subject} is still on hold: {}", ids.join(", "));
     }
     Ok(())
+}
+
+/// Subject ids with the line each came from.
+type SubjectLines = Vec<(Vec<u8>, usize)>;
+
+/// Subject ids from a file ("-" for standard input): one per line, line
+/// endings removed, blank lines skipped, duplicates dropped. Returns
+/// (subject bytes, line number) pairs and the number of duplicates.
+fn read_subjects(file: &Path, hex_subjects: bool) -> Result<(SubjectLines, usize), Failure> {
+    let text = if file == Path::new("-") {
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)
+            .map_err(|e| Failure::error(format!("cannot read standard input: {e}")))?;
+        s
+    } else {
+        std::fs::read_to_string(file)
+            .map_err(|e| Failure::error(format!("cannot read {}: {e}", file.display())))?
+    };
+    let mut seen = std::collections::HashSet::new();
+    let (mut out, mut duplicates) = (Vec::new(), 0);
+    for (i, raw) in text.split('\n').enumerate() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line.is_empty() {
+            continue;
+        }
+        let n = i + 1;
+        if line.trim() != line {
+            return Err(Failure::usage(format!(
+                "line {n} has leading or trailing whitespace; subject ids are matched \
+                 exactly, so fix the file (nothing was changed)"
+            )));
+        }
+        let bytes = subject_bytes(line, hex_subjects).map_err(|_| {
+            Failure::usage(format!("line {n} is not valid hex (nothing was changed)"))
+        })?;
+        if seen.insert(bytes.clone()) {
+            out.push((bytes, n));
+        } else {
+            duplicates += 1;
+        }
+    }
+    if out.is_empty() {
+        return Err(Failure::usage("no subject ids in the file"));
+    }
+    Ok((out, duplicates))
+}
+
+/// Line numbers, at most 20, then "and N more".
+fn lines_list(lines: &[usize]) -> String {
+    let shown: Vec<String> = lines.iter().take(20).map(usize::to_string).collect();
+    let more = lines.len().saturating_sub(20);
+    if more > 0 {
+        format!("lines {} and {more} more", shown.join(", "))
+    } else {
+        format!("line(s) {}", shown.join(", "))
+    }
+}
+
+pub fn hold_bulk(
+    loc: &Location,
+    file: &Path,
+    hex_subjects: bool,
+    hold_id: &str,
+    reason: &str,
+    place: bool,
+) -> Result<(), Failure> {
+    use keyshred::HoldOutcome;
+    // Read and check the whole file before changing anything.
+    let (subjects, duplicates) = read_subjects(file, hex_subjects)?;
+    let source = if file == Path::new("-") {
+        "standard input".to_string()
+    } else {
+        file.display().to_string()
+    };
+    eprintln!(
+        "read {} subject id(s) from {source}{}",
+        subjects.len(),
+        if duplicates > 0 {
+            format!(" ({duplicates} duplicate(s) ignored)")
+        } else {
+            String::new()
+        }
+    );
+    let (rt, client) = hold_client(loc)?;
+    let refs: Vec<&[u8]> = subjects.iter().map(|(b, _)| b.as_slice()).collect();
+    let report = if place {
+        rt.block_on(client.place_legal_hold_many(&refs, hold_id, reason))
+    } else {
+        rt.block_on(client.release_legal_hold_many(&refs, hold_id, reason))
+    }
+    .map_err(sdk)?;
+
+    let lines_where = |want: fn(&HoldOutcome) -> bool| -> Vec<usize> {
+        report
+            .outcomes
+            .iter()
+            .zip(&subjects)
+            .filter(|(o, _)| want(o))
+            .map(|(_, (_, line))| *line)
+            .collect()
+    };
+    let changed = report.count(&HoldOutcome::Changed);
+    let unchanged = report.count(&HoldOutcome::Unchanged);
+    if place {
+        println!("placed hold {hold_id} on {changed} subject(s); {unchanged} already had it");
+    } else {
+        println!("released hold {hold_id} on {changed} subject(s); {unchanged} did not have it");
+    }
+    let conflicts = lines_where(|o| matches!(o, HoldOutcome::Conflict));
+    if !conflicts.is_empty() {
+        println!(
+            "conflict: {} subject(s) already have hold {hold_id} with a different reason ({})",
+            conflicts.len(),
+            lines_list(&conflicts)
+        );
+    }
+    let failed = lines_where(|o| matches!(o, HoldOutcome::Failed(_)));
+    if !failed.is_empty() {
+        let first = report.outcomes.iter().find_map(|o| match o {
+            HoldOutcome::Failed(m) => Some(m.as_str()),
+            _ => None,
+        });
+        println!(
+            "failed: {} subject(s) ({}); first error: {}",
+            failed.len(),
+            lines_list(&failed),
+            first.unwrap_or("")
+        );
+        println!("run the same command again to retry them");
+    }
+    if report.is_complete() {
+        Ok(())
+    } else {
+        Err(Failure {
+            code: EXIT_PARTIAL,
+            message: "the hold operation did not complete for every subject".into(),
+        })
+    }
 }
 
 pub fn hold_show(loc: &Location, subject: &str, hex_subject: bool) -> Result<(), Failure> {

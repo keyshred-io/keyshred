@@ -168,6 +168,23 @@ def test_legal_holds(ks, policy):
     assert refused[0]["hold_ids"] == ["L-17", "R-3"]
 
 
+def test_bulk_legal_holds(ks):
+    ks.place_legal_hold(5, "L-17", reason="something else")
+    subjects = [1, 2, "3", b"4", 5, 2]
+    report = ks.place_legal_hold_many(subjects, "L-17", reason="litigation")
+    assert report == {"changed": 4, "unchanged": 1, "conflicts": [4], "failed": []}
+    assert [h["hold_id"] for h in ks.legal_holds("3")] == ["L-17"]
+    with pytest.raises(keyshred.LegalHoldError):
+        ks.forget(1, reason="erasure request")
+    released = ks.release_legal_hold_many(range(1, 5), "L-17", reason="settled")
+    assert released["changed"] == 4
+    assert ks.forget(1, reason="erasure request")["outcome"] == "no_key_found"
+    with pytest.raises(TypeError):
+        ks.place_legal_hold_many([1.5], "L-17", reason="r")
+    with pytest.raises(ValueError):
+        ks.place_legal_hold_many([1], "", reason="r")
+
+
 def test_errors(ks, policy):
     safe = ks.encrypt(customers(), policy, table_name="customers")
     with pytest.raises(ValueError):

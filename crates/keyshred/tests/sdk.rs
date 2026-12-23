@@ -771,3 +771,79 @@ async fn audit_export_reads_and_verifies() {
     assert_eq!(raw.len(), 2);
     assert!(none.is_none());
 }
+
+#[tokio::test]
+async fn bulk_holds_report_each_subject_and_audit_counts() {
+    use keyshred::HoldOutcome;
+    let dir = tempfile::tempdir().unwrap();
+    let ks = client(dir.path()).await;
+    // Subject 3 already has the hold; subject 5 has the id with another reason.
+    ks.place_legal_hold(b"3", "L-17", "litigation")
+        .await
+        .unwrap();
+    ks.place_legal_hold(b"5", "L-17", "something else")
+        .await
+        .unwrap();
+    let before = ks.audit().entries().await.unwrap().len();
+
+    let ids: Vec<String> = (0..40).map(|i| i.to_string()).collect();
+    let subjects: Vec<&[u8]> = ids.iter().map(|s| s.as_bytes()).collect();
+    let report = ks
+        .place_legal_hold_many(&subjects, "L-17", "litigation")
+        .await
+        .unwrap();
+    assert_eq!(report.outcomes.len(), 40);
+    assert_eq!(report.outcomes[3], HoldOutcome::Unchanged);
+    assert_eq!(report.outcomes[5], HoldOutcome::Conflict);
+    assert_eq!(report.count(&HoldOutcome::Changed), 38);
+    assert!(!report.is_complete());
+    for s in ["0", "17", "39"] {
+        assert_eq!(
+            ks.legal_holds(s.as_bytes()).await.unwrap()[0].hold_id,
+            "L-17"
+        );
+    }
+
+    // Two audit entries: started (with the number requested) and done.
+    let entries = ks.audit().entries().await.unwrap();
+    assert_eq!(entries.len(), before + 2);
+    let (start, done) = (&entries[before], &entries[before + 1]);
+    assert_eq!(start.action, Action::HoldPlaced);
+    assert_eq!(start.outcome.as_deref(), Some("bulk_started"));
+    assert_eq!(start.subjects, Some(40));
+    assert!(
+        start.subject_hash.is_none(),
+        "no per-subject list in the log"
+    );
+    assert_eq!(
+        done.outcome.as_deref(),
+        Some("bulk_done: changed 38, unchanged 1, conflicts 1, failed 0")
+    );
+    assert_eq!(done.hold_ids.as_deref(), Some(&["L-17".to_string()][..]));
+
+    // Running it again completes nothing new: idempotent.
+    let again = ks
+        .place_legal_hold_many(&subjects, "L-17", "litigation")
+        .await
+        .unwrap();
+    assert_eq!(again.count(&HoldOutcome::Unchanged), 39);
+
+    // Bulk release removes only this hold id.
+    ks.place_legal_hold(b"7", "R-3", "inquiry").await.unwrap();
+    let released = ks
+        .release_legal_hold_many(&subjects, "L-17", "settled")
+        .await
+        .unwrap();
+    assert_eq!(released.count(&HoldOutcome::Changed), 40);
+    assert!(ks.legal_holds(b"0").await.unwrap().is_empty());
+    assert_eq!(ks.legal_holds(b"7").await.unwrap()[0].hold_id, "R-3");
+
+    // Invalid input: nothing placed, nothing logged.
+    let n = ks.audit().entries().await.unwrap().len();
+    assert!(ks
+        .place_legal_hold_many(&subjects, " bad", "r")
+        .await
+        .is_err());
+    assert_eq!(ks.audit().entries().await.unwrap().len(), n);
+    assert_eq!(ks.audit().verify().await.unwrap(), n as u64);
+}
