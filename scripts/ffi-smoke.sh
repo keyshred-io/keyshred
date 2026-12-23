@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Build libkeyshred.a and link a small C program against it, to check that the
-# static library and keyshred.h work from C (as the DuckDB extension uses them).
+# static library and keyshred.h work from C (as the DuckDB extension uses them):
+# one value round trip, and bulk legal holds on a local development store.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -33,4 +34,5 @@ ${CC:-cc} -Wall -Wextra -Werror \
   crates/keyshred-ffi/tests/c/smoke.c \
   "$target_dir/release/libkeyshred.a" $native_libs \
   -o "$out_dir/smoke"
-"$out_dir/smoke"
+mkdir "$out_dir/store"
+"$out_dir/smoke" "$out_dir/store"

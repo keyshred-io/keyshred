@@ -3,6 +3,7 @@
 """Type stubs for the native module."""
 
 from os import PathLike
+from collections.abc import Iterable
 from typing import Any
 
 import pyarrow as pa
@@ -73,7 +74,24 @@ class Client:
         """Read Parquet and decrypt; purpose is required (kwargs go to pyarrow.parquet.read_table)."""
     def forget(self, subject_id: SubjectId, reason: str) -> dict[str, Any]:
         """Destroy the subject's key; returns the erasure certificate."""
-    def place_legal_hold(self, subject_id: SubjectId, reason: str) -> bool: ...
-    def release_legal_hold(self, subject_id: SubjectId, reason: str) -> bool: ...
+    def place_legal_hold(self, subject_id: SubjectId, hold_id: str, reason: str) -> bool:
+        """Place hold hold_id (the matter's reference); forget refuses while any hold remains."""
+    def release_legal_hold(
+        self, subject_id: SubjectId, hold_id: str, reason: str
+    ) -> dict[str, str] | None:
+        """Release one hold; returns it, or None if the subject did not have it."""
+    def place_legal_hold_many(
+        self, subject_ids: Iterable[SubjectId], hold_id: str, reason: str
+    ) -> dict[str, Any]:
+        """Place one hold on many subjects; re-run to complete a partial run.
+
+        Returns {"changed": int, "unchanged": int, "conflicts": [index], "failed": [(index, message)]}.
+        """
+    def release_legal_hold_many(
+        self, subject_ids: Iterable[SubjectId], hold_id: str, reason: str
+    ) -> dict[str, Any]:
+        """Release one hold on many subjects; same result as place_legal_hold_many."""
+    def legal_holds(self, subject_id: SubjectId) -> list[dict[str, str]]:
+        """The subject's holds (hold_id, reason, actor, placed_at), sorted by hold_id."""
     def verify_audit(self) -> int: ...
     def audit_entries(self) -> list[dict[str, Any]]: ...

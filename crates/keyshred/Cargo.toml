@@ -16,6 +16,8 @@ keyshred-kms.workspace = true
 arrow-array.workspace = true
 arrow-schema.workspace = true
 async-trait.workspace = true
+# Bounded concurrency for bulk legal holds (no crypto; also used by keyshred-store).
+futures-util.workspace = true
 hex.workspace = true
 hmac.workspace = true
 rand_core.workspace = true

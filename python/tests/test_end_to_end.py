@@ -141,13 +141,48 @@ def test_subject_ids_from_python_match_columns(ks, policy):
         ks.forget(True, reason="bool is not a subject id")
 
 
-def test_legal_hold(ks, policy):
+def test_legal_holds(ks, policy):
     ks.encrypt(customers(), policy, table_name="customers")
-    assert ks.place_legal_hold(4711, reason="litigation hold L-17")
-    with pytest.raises(keyshred.LegalHoldError):
+    assert ks.place_legal_hold(4711, "L-17", reason="litigation")
+    assert ks.place_legal_hold(4711, "R-3", reason="regulator inquiry")
+    assert not ks.place_legal_hold(4711, "R-3", reason="regulator inquiry")
+    with pytest.raises(keyshred.LegalHoldError, match="different reason"):
+        ks.place_legal_hold(4711, "R-3", reason="something else")
+    with pytest.raises(ValueError):
+        ks.place_legal_hold(4711, " bad id", reason="r")
+    holds = ks.legal_holds(4711)
+    assert [h["hold_id"] for h in holds] == ["L-17", "R-3"]
+    assert holds[0]["reason"] == "litigation" and holds[0]["actor"] == "pytest"
+
+    with pytest.raises(keyshred.LegalHoldError, match="L-17, R-3"):
         ks.forget(4711, reason="erasure request")
-    assert ks.release_legal_hold(4711, reason="case closed")
+    released = ks.release_legal_hold(4711, "L-17", reason="case closed")
+    assert released["reason"] == "litigation"
+    assert ks.release_legal_hold(4711, "L-17", reason="again") is None
+    with pytest.raises(keyshred.LegalHoldError, match="R-3"):
+        ks.forget(4711, reason="erasure request")
+    assert ks.release_legal_hold(4711, "R-3", reason="closed")
+    assert ks.legal_holds(4711) == []
     assert ks.forget(4711, reason="erasure request")["outcome"] == "key_destroyed"
+    refused = [e for e in ks.audit_entries() if e["action"] == "forget_refused"]
+    assert refused[0]["hold_ids"] == ["L-17", "R-3"]
+
+
+def test_bulk_legal_holds(ks):
+    ks.place_legal_hold(5, "L-17", reason="something else")
+    subjects = [1, 2, "3", b"4", 5, 2]
+    report = ks.place_legal_hold_many(subjects, "L-17", reason="litigation")
+    assert report == {"changed": 4, "unchanged": 1, "conflicts": [4], "failed": []}
+    assert [h["hold_id"] for h in ks.legal_holds("3")] == ["L-17"]
+    with pytest.raises(keyshred.LegalHoldError):
+        ks.forget(1, reason="erasure request")
+    released = ks.release_legal_hold_many(range(1, 5), "L-17", reason="settled")
+    assert released["changed"] == 4
+    assert ks.forget(1, reason="erasure request")["outcome"] == "no_key_found"
+    with pytest.raises(TypeError):
+        ks.place_legal_hold_many([1.5], "L-17", reason="r")
+    with pytest.raises(ValueError):
+        ks.place_legal_hold_many([1], "", reason="r")
 
 
 def test_errors(ks, policy):

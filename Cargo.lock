@@ -1670,6 +1670,7 @@ dependencies = [
  "arrow-array",
  "arrow-schema",
  "async-trait",
+ "futures-util",
  "hex",
  "hmac 0.12.1",
  "keyshred-core",
@@ -1692,10 +1693,13 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "hex",
+ "keyshred",
  "keyshred-core",
  "rand_core 0.6.4",
  "serde",
  "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
