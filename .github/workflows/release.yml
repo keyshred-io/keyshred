@@ -1,0 +1,211 @@
+# Release: build the `keyshred` CLI and libkeyshred (static library and
+# keyshred.h) for every supported platform, with SHA-256 checksums, CycloneDX
+# SBOMs and signed build provenance (GitHub artifact attestations, Sigstore).
+#
+# - A pushed `v*` tag builds, attests and creates a DRAFT pre-release with the
+#   changelog section as notes. A maintainer reviews and publishes it.
+# - A manual run is a dry run: the same build and packaging, uploaded as
+#   workflow artifacts only. Nothing is attested or released.
+#
+# Python wheels are built and published by python.yml; crates.io publishing
+# is a separate maintainer step. See docs/releasing.md.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Never cancel a release half way.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: check
+        name: Version, tag and changelog
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: scripts/release-check.sh "$TAG" >>"$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux on Ubuntu 22.04 (glibc 2.35), so the binaries also run on
+          # older distributions than the newest runner image.
+          - { target: x86_64-unknown-linux-gnu, runner: ubuntu-22.04 }
+          - { target: aarch64-unknown-linux-gnu, runner: ubuntu-22.04-arm }
+          - { target: aarch64-apple-darwin, runner: macos-latest }
+          # Cross-compiled on the Apple silicon runner (as the wheels are).
+          - { target: x86_64-apple-darwin, runner: macos-latest, cross: true }
+          - { target: x86_64-pc-windows-msvc, runner: windows-latest }
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.check.outputs.version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build the CLI
+        # Default features: every cloud backend (S3, GCS, Azure, AWS KMS).
+        run: cargo build --release --locked --target "$TARGET" -p keyshred-cli
+
+      - name: Build libkeyshred and record its native libraries
+        # The release library includes every cloud backend. rustc prints the
+        # system libraries a static library needs only while compiling it;
+        # they are shipped in native-static-libs.txt for the linker.
+        run: |
+          cargo rustc --release --locked --target "$TARGET" -p keyshred-ffi \
+            --features aws,gcp,azure --color never -- --print native-static-libs \
+            2> rustc.log || { cat rustc.log; exit 1; }
+          sed -n 's/.*native-static-libs: //p' rustc.log | tail -n 1 >native-static-libs.txt
+          test -s native-static-libs.txt
+          cat native-static-libs.txt
+
+      - name: Self-test the CLI against the test vectors
+        if: ${{ !matrix.cross }}
+        run: target/"$TARGET"/release/keyshred selftest
+
+      - name: Link the shipped library from C and run the smoke test
+        # Uses exactly the files that are shipped: libkeyshred.a, keyshred.h
+        # and native-static-libs.txt.
+        if: ${{ !matrix.cross && runner.os != 'Windows' }}
+        run: |
+          # shellcheck disable=SC2046  # the file holds a list of linker flags
+          cc -Wall -Wextra -Werror -I crates/keyshred-ffi/include \
+            crates/keyshred-ffi/tests/c/smoke.c target/"$TARGET"/release/libkeyshred.a \
+            $(cat native-static-libs.txt) -o smoke
+          mkdir smoke-store
+          ./smoke smoke-store
+
+      - name: Package
+        run: |
+          if [[ "$RUNNER_OS" == "Windows" ]]; then exe=keyshred.exe lib=keyshred.lib
+          else exe=keyshred lib=libkeyshred.a; fi
+          cli="keyshred-$VERSION-$TARGET"
+          ffi="libkeyshred-$VERSION-$TARGET"
+          mkdir -p dist "$cli" "$ffi/include" "$ffi/lib"
+          cp "target/$TARGET/release/$exe" LICENSE NOTICE README.md "$cli/"
+          cp "target/$TARGET/release/$lib" "$ffi/lib/"
+          cp crates/keyshred-ffi/include/keyshred.h "$ffi/include/"
+          cp LICENSE NOTICE native-static-libs.txt "$ffi/"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            7z a -tzip "dist/$cli.zip" "$cli" >/dev/null
+            7z a -tzip "dist/$ffi.zip" "$ffi" >/dev/null
+          else
+            tar -czf "dist/$cli.tar.gz" "$cli"
+            tar -czf "dist/$ffi.tar.gz" "$ffi"
+          fi
+          ls -l dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  sbom:
+    needs: check
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: CycloneDX SBOMs for the shipped binaries
+        run: |
+          cargo install --locked cargo-cyclonedx
+          cargo cyclonedx --format json --all-features
+          mkdir dist
+          for crate in keyshred-cli keyshred-ffi; do
+            cp "crates/$crate/$crate.cdx.json" "dist/sbom-$crate-$VERSION.cdx.json"
+          done
+          ls -l dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-sbom
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: [check, build, sbom]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the draft release (tags only)
+      id-token: write # Sigstore signing for attestations (tags only)
+      attestations: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum -- * >SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Attest build provenance
+        if: github.ref_type == 'tag'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/keyshred-${{ env.VERSION }}-*
+            dist/libkeyshred-${{ env.VERSION }}-*
+      - name: Attest the CLI SBOM
+        if: github.ref_type == 'tag'
+        uses: actions/attest-sbom@v2
+        with:
+          subject-path: dist/keyshred-${{ env.VERSION }}-*
+          sbom-path: dist/sbom-keyshred-cli-${{ env.VERSION }}.cdx.json
+      - name: Attest the library SBOM
+        if: github.ref_type == 'tag'
+        uses: actions/attest-sbom@v2
+        with:
+          subject-path: dist/libkeyshred-${{ env.VERSION }}-*
+          sbom-path: dist/sbom-keyshred-ffi-${{ env.VERSION }}.cdx.json
+
+      - name: Create the draft pre-release
+        # Draft: a maintainer reviews and publishes it. Pre-release while the
+        # format is a draft (0.x): nothing should protect production data yet.
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          scripts/release-check.sh "$TAG" notes.md >/dev/null
+          gh release create "$TAG" dist/* --draft --prerelease --verify-tag \
+            --title "KeyShred $VERSION" --notes-file notes.md
+
+      - name: Dry run summary
+        if: github.ref_type != 'tag'
+        run: |
+          {
+            echo "### Release dry run for $VERSION"
+            echo "Built and packaged; nothing was attested or released."
+            echo '```'
+            cat dist/SHA256SUMS
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"

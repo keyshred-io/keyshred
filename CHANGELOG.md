@@ -12,6 +12,16 @@ stated purpose, and `forget` erases a subject without rewriting files.
 
 ### Added
 
+- Release pipeline (`.github/workflows/release.yml`): a `v*` tag builds the
+  CLI and libkeyshred for Linux (x86_64, arm64), macOS (Apple silicon,
+  Intel) and Windows, smoke-tests the shipped files, and creates a draft
+  pre-release with SHA-256 checksums, CycloneDX SBOMs and signed build
+  provenance (GitHub artifact attestations). A manual run is a dry run.
+  `scripts/release-check.sh` checks the version, tag and changelog. Maintainer
+  guide and download verification: [docs/releasing.md](docs/releasing.md).
+- Repository protection as code: rulesets for `main` and release tags
+  (`.github/rulesets/`) and `CODEOWNERS`. TestPyPI dry runs can be repeated,
+  and PyPI uploads carry PEP 740 attestations.
 - Self-describing encrypted data. `encrypt` records the table name and
   subject column in the schema metadata (`keyshred.table`,
   `keyshred.subject`), which Parquet keeps. See
