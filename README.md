@@ -138,6 +138,10 @@ and every dependency is checked for licences and advisories
 Please report vulnerabilities privately: see [SECURITY.md](SECURITY.md).
 The cryptographic design has not yet been independently reviewed.
 
+Release files come with SHA-256 checksums, SBOMs and signed build provenance;
+[docs/releasing.md](docs/releasing.md#4-verifying-a-download) shows how to
+verify a download.
+
 ## Licence
 
 Apache License 2.0. Copyright 2026 DataToGo Limited. KeyShred is developed by

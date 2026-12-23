@@ -11,3 +11,6 @@ __pycache__/
 dist/
 python/keyshred/*.so
 python/keyshred/*.pyd
+
+# CycloneDX SBOMs from `cargo cyclonedx` (built by the release workflow)
+*.cdx.json
