@@ -9,106 +9,189 @@
 **Crypto-shredding for the lakehouse.** Destroy the key, not the data.
 
 KeyShred encrypts personal data field by field, with a separate key for every
-data subject (for example, every customer). To erase someone, destroy their
-key: every copy of their protected fields, in Parquet files, lake snapshots,
-time travel, backups and exports, becomes unreadable at once. No files are
+data subject (for example, every customer). To erase someone, you destroy
+their key: every copy of their protected fields, in Parquet files, lake
+snapshots, time travel, backups and exports, becomes unreadable. No files are
 rewritten.
 
 - **Analytics keep working.** Non-personal columns (amounts, dates, statuses,
   surrogate ids) stay in the clear, so aggregates and joins still run, and
-  records you must retain for regulators survive erasure.
-- **Safe for AI agents.** Agents, BI tools and analysts query the lake with the engine of your choice
-  (DuckDB first).
-  Without decryption rights they see only ciphertext. Access is enforced by who
-  can obtain keys, not by SQL permissions, so a different query, direct file
-  access or a prompt injection cannot get around it.
+  records you must keep for regulators survive erasure.
+- **Safe for AI agents.** An agent, BI tool or analyst without key access
+  reads the same files and sees only ciphertext in the protected columns.
+  Access is enforced by who can obtain keys, not by SQL permissions, so a
+  different query, direct file access or a prompt injection cannot get
+  around it.
+- **Auditable erasure.** Every erasure returns a certificate, legal holds
+  block erasure while a matter is open, and every use of keys is recorded
+  in a hash-chained audit log, each decryption with its stated purpose.
 
-> **Status: early development (0.1.0, first working release).** The encryption
-> format is a draft and the APIs will change. Do not use it to protect
-> production data yet.
+> [!WARNING]
+> **Early development (0.1.0).** The encryption format is a draft, the APIs
+> will change, and the cryptographic design has not been independently
+> reviewed. Do not use KeyShred to protect production data yet.
 
-**Try it:** [examples/customers](examples/customers) takes a customer table
-from a source database to an encrypted Parquet file in the lake. An AI agent
-reads it and sees ciphertext, an administrator reads plaintext with a stated
-purpose, and one customer is erased.
+## How it works
 
-## What exists today
-
-| Path | What it is |
-|---|---|
-| [`crates/keyshred-core`](crates/keyshred-core) | The encryption format (AES-256-GCM, per-subject key, context-bound) in Rust. No I/O. |
-| [`crates/keyshred`](crates/keyshred) | The SDK: YAML policies, encrypt and decrypt Arrow record batches, `forget` with legal holds and erasure certificates, hash-chained audit log |
-| [`crates/keyshred-store`](crates/keyshred-store), [`crates/keyshred-kms`](crates/keyshred-kms) | Key store (sharded format on a local folder or object storage: S3 and S3-compatible, GCS, Azure Blob) and KMS (AWS KMS, development key) |
-| [`python/`](python) | The Python package (`keyshred`, not yet on PyPI): encrypt and decrypt pyarrow, Polars or DuckDB data, read and write self-describing encrypted Parquet, `forget`, legal holds |
-| [`examples/customers`](examples/customers) | End-to-end sample: encrypt at ingest, what an AI agent sees, audited admin access, erasure (tested in CI) |
-| [`crates/keyshred-ffi`](crates/keyshred-ffi) | C interface: `libkeyshred.a` and [`keyshred.h`](crates/keyshred-ffi/include/keyshred.h) |
-| [`crates/keyshred-cli`](crates/keyshred-cli) | The `keyshred` operator command: `init` (create and check stores), `forget` (erase a subject, print the certificate), `hold place/release/show`, `audit verify`, `audit export`. See [docs/cli.md](docs/cli.md) |
-| [`docs/spec/encryption-format.md`](docs/spec/encryption-format.md), [`docs/spec/key-store-format.md`](docs/spec/key-store-format.md), [`docs/spec/legal-holds.md`](docs/spec/legal-holds.md) | Formats of encrypted values, the key store and legal holds: the contract between implementations |
-| [`testdata/`](testdata) | Test vectors every implementation must reproduce |
-| [`docs/threat-model.md`](docs/threat-model.md), [`docs/architecture.md`](docs/architecture.md) | Architecture (target design) and threat model |
-| [`migrations/`](migrations) | Schema for the optional Postgres key-store backend |
-
-## What is planned
-
-All in this repository, as one Rust workspace:
-
-- **Key store**: Postgres and DynamoDB as optional backends.
-- **KMS**: GCP KMS, Azure Key Vault and HashiCorp Vault.
-- **SDK additions**: scheduled retention rules, more column types.
-- **Python package on PyPI**: `pip install keyshred`, once the first release
-  is published.
-- **DuckDB extension** ([keyshred-duckdb](https://github.com/keyshred-io/keyshred-duckdb)),
-  linking the same Rust core, so files written from Python decrypt in DuckDB
-  and the other way round.
-
-| Package | Published to |
-|---|---|
-| `keyshred` (Python) | PyPI |
-| `keyshred`, `keyshred-core` (Rust) | crates.io |
-| `keyshred` CLI | GitHub Releases, later Homebrew |
-| `libkeyshred.a` + `keyshred.h` | GitHub Releases |
-
-None of these packages is published yet.
-
-## Build
-
-Requires Rust 1.95 or later. No services are needed.
-
-```bash
-cargo test --all
-cargo run -p keyshred-cli -- selftest
+```mermaid
+flowchart LR
+    src[(Source data)] -->|encrypt at ingest| lake[(Parquet in the lake)]
+    keys[(Key store<br/>one key per subject)] -.->|keys| src
+    lake -->|no key access| agent[AI agent, BI tool:<br/>ciphertext]
+    lake -->|keys + stated purpose| reader[Authorised reader:<br/>plaintext, audited]
+    forget[forget subject] -->|destroy key| keys
 ```
 
-The object-storage and AWS KMS code is behind the `aws`, `gcp` and `azure`
-Cargo features (`cargo test --all --all-features`). Its live tests run against
-local emulators (RustFS and local-kms) with Docker:
+1. **Encrypt before the data lands.** A job (Python today) encrypts the
+   columns named in a YAML policy, each value under its row's subject key and
+   bound to its table, column and subject, so a value copied elsewhere fails
+   to decrypt. Files are self-describing: decrypting them needs no policy.
+2. **Read with or without keys.** Anyone can read the files; only clients
+   that can obtain keys see plaintext, and they must state a purpose.
+3. **Forget.** Destroying a subject's key makes every copy of their protected
+   fields unreadable. Their rows remain, with the protected fields reading as
+   erased (null) and the clear columns intact.
 
-```bash
-scripts/test-object-storage.sh        # start emulators, run the live tests
-scripts/test-object-storage.sh down   # remove them
+Keys live in a separate key store (sharded files on object storage or a local
+folder), wrapped by your KMS. See [docs/architecture.md](docs/architecture.md)
+and the [threat model](docs/threat-model.md).
+
+## Example
+
+```python
+import pyarrow as pa
+import pyarrow.parquet as pq
+import keyshred
+
+ks = keyshred.Client.local("./.keyshred", actor="etl-job")  # development only
+policy = keyshred.Policy.from_yaml("""
+version: 1
+tables:
+  customers:
+    subject: customer_id
+    encrypt: [name, email]
+""")
+
+customers = pa.table({
+    "customer_id": [1, 2],
+    "name": ["Alice Example", "Bob Example"],
+    "email": ["alice@example.com", "bob@example.com"],
+    "balance": [120.50, 99.00],
+})
+
+# Encrypt before the file lands in the lake.
+ks.write_table(customers, "customers.parquet", policy, table_name="customers")
+
+# Without key access (any Parquet reader): protected columns are ciphertext.
+pq.read_table("customers.parquet").to_pylist()[0]
+# {'customer_id': 1, 'name': b'\x01\x01]w\x1fLO...', 'email': b'\x01\x01]w...', 'balance': 120.5}
+
+# An authorised reader decrypts, stating a purpose for the audit log.
+ks.read_table("customers.parquet", purpose="support case 991").to_pylist()[0]
+# {'customer_id': 1, 'name': 'Alice Example', 'email': 'alice@example.com', 'balance': 120.5}
+
+# Erase customer 2 by destroying their key. The file is not rewritten.
+ks.forget(2, reason="erasure request 2026-001")["outcome"]
+# 'key_destroyed'
+ks.read_table("customers.parquet", purpose="audit", erased_column="erased").to_pylist()[1]
+# {'customer_id': 2, 'name': None, 'email': None, 'balance': 99.0, 'erased': True}
 ```
 
-`cargo build --release -p keyshred-ffi` produces `libkeyshred.a` for linking
-into C and C++ code. `scripts/ffi-smoke.sh` builds it and links a small C test
-program against it.
-
-Python package, in a virtualenv with `maturin`, `pyarrow` and `pytest`:
+Operators use the `keyshred` command for the same store
+([docs/cli.md](docs/cli.md)):
 
 ```bash
+keyshred --local ./.keyshred hold place 1 --id L-17 --reason "litigation hold"
+keyshred --local ./.keyshred forget 1 --reason "erasure request 2026-002" --yes  # refused (exit 3): on hold
+keyshred --local ./.keyshred audit verify
+```
+
+For a fuller walk-through, from a source database to an erased customer, see
+[examples/customers](examples/customers).
+
+## Features
+
+| | |
+|---|---|
+| **Encryption** | AES-256-GCM per value, a separate 256-bit key per subject, bound to table, column and subject. [Specified](docs/spec/encryption-format.md), with [test vectors](testdata) checked by an independent implementation. |
+| **Erasure** | `forget` destroys the key, re-seals its key-store shard under a new shard key, and returns an erasure certificate. Erased values read as null with a per-row flag, never as an error that aborts a query. |
+| **Legal holds** | Several holds per subject, one per legal matter, placed and released singly or in bulk from a file. `forget` refuses while any hold remains. [Specified](docs/spec/legal-holds.md). |
+| **Audit** | Append-only, hash-chained log of key access (who, purpose, tables, columns, counts) and erasures, with pseudonymous subject hashes and no personal data. Verify and export it with read access only. |
+| **Key store** | Sharded, sealed key files with exactly one key per subject under concurrent writers (conditional writes). Local folder, or object storage: Amazon S3 and S3-compatible stores, Google Cloud Storage, Azure Blob Storage. [Specified](docs/spec/key-store-format.md). |
+| **KMS** | AWS KMS, or a local development key. |
+| **Interfaces** | Python (pyarrow, Polars and DuckDB objects; Parquet), Rust SDK (Arrow), C library (`libkeyshred` and [`keyshred.h`](crates/keyshred-ffi/include/keyshred.h), Arrow C Data Interface), and the `keyshred` CLI. |
+
+## Limitations
+
+Know these before relying on KeyShred:
+
+- **Not yet reviewed.** No independent cryptographic review has taken place.
+- **Erasure is not instantaneous everywhere.** Other running clients may use
+  a cached key until their cache expires (60 seconds by default,
+  configurable). Copies of the key store held outside KeyShred's control
+  (backups, replicas, provider soft delete) keep old keys until the KMS key
+  version that wrapped them is destroyed; KeyShred does not automate that
+  yet. See the [threat model](docs/threat-model.md).
+- **No equality joins or filters on encrypted columns.** Encryption is
+  randomised; a deterministic mode needs its own design and review. Join on
+  surrogate ids kept in the clear.
+- **Text and binary columns only** are encrypted today.
+- **Quasi-identifiers** (postcode, date of birth, gender) can re-identify
+  people even when names are encrypted. Decide which columns to protect.
+- **DuckDB decryption is planned**, not available: DuckDB can read the files
+  today but sees ciphertext in protected columns.
+- **Key rotation** (KMS master key, per-subject keys) and resharding are not
+  implemented yet.
+
+## Getting started
+
+Nothing is published to PyPI or crates.io yet, so build from source.
+Requires Rust 1.95 or later and, for the Python package, Python 3.11 or later.
+
+```bash
+git clone https://github.com/keyshred-io/keyshred && cd keyshred
+cargo test --all                          # Rust tests
+cargo run -p keyshred-cli -- selftest     # check the build against the test vectors
+cargo install --path crates/keyshred-cli  # the keyshred command
+```
+
+Python package, in a virtual environment:
+
+```bash
+pip install maturin pyarrow pytest
 maturin build --release --manifest-path python/Cargo.toml --out dist
 pip install --no-deps --find-links dist keyshred
 python -I -m pytest -q python/tests
 ```
 
-Optional: `docker compose -f docker-compose.dev.yml up -d` starts Postgres and
-a Vault dev server for work on the Postgres backend and Vault KMS provider.
+More for contributors, including object-storage tests against local
+emulators and the C library: [CONTRIBUTING.md](CONTRIBUTING.md).
 
-## Related work
+## Documentation
 
-KeyShred did not invent crypto-shredding. It builds on prior art, including
-Conduktor Gateway (Kafka), the Axon and Akka event-sourcing libraries, Cossack
-Labs Acra, Skyflow, the DuckDB `privacy` extension and VCrypt (CWI, 2025).
-What it adds is ready-to-use per-subject erasure for the lakehouse, whichever engine queries it.
+| Document | What it covers |
+|---|---|
+| [docs/architecture.md](docs/architecture.md) | Key hierarchy, key store, caches, roles |
+| [docs/threat-model.md](docs/threat-model.md) | What KeyShred protects against, and what it does not |
+| [docs/cli.md](docs/cli.md) | The `keyshred` command: init, forget, holds, audit |
+| [docs/spec/](docs/spec) | Formats of encrypted values, the key store and legal holds: the contract between implementations |
+| [docs/compliance.md](docs/compliance.md) | Mapping to UK and EU GDPR, PCI DSS and retention rules, with gaps |
+| [docs/releasing.md](docs/releasing.md) | Releases, and how to verify a download |
+| [CHANGELOG.md](CHANGELOG.md) | What changed in each version |
+
+## Roadmap
+
+- **DuckDB extension** ([keyshred-duckdb](https://github.com/keyshred-io/keyshred-duckdb)),
+  linking the same Rust core through the C library, so files written from
+  Python decrypt in DuckDB and the other way round; then DuckLake.
+- **Releases:** the Python package on PyPI, Rust crates on crates.io, and the
+  CLI and C library on GitHub Releases (later Homebrew).
+- **Quickstart:** a Docker Compose demo of an AI agent before and after
+  `forget`.
+- **Key lifecycle:** KMS master-key rotation, resharding, scheduled retention.
+- **More backends:** GCP KMS, Azure Key Vault, HashiCorp Vault; Postgres and
+  DynamoDB key stores.
+- **Deterministic mode** for equality joins, after a separate design review.
 
 ## Regulations
 
@@ -118,12 +201,20 @@ management, retention) and retention rules such as AML and MiFID II that
 conflict with erasure. See [docs/compliance.md](docs/compliance.md) for the
 mapping and its gaps.
 
-KeyShred is a technical control, not a compliance certificate. It must never
-be used to store card security codes (CVV2/CVC2), PINs or track data, which
-PCI DSS forbids keeping after authorisation even when encrypted.
-Crypto-shredding is widely accepted as a way to erase personal data, but its
-legal standing is not settled in every jurisdiction. Take your own legal
-advice.
+KeyShred is a technical control, not a compliance certificate: using it does
+not by itself make anyone compliant. It must never be used to store card
+security codes (CVV2/CVC2), PINs or track data, which PCI DSS forbids keeping
+after authorisation, even encrypted. Crypto-shredding is widely accepted as a
+way to erase personal data, but its legal standing is not settled in every
+jurisdiction. Take your own legal advice.
+
+## Related work
+
+KeyShred did not invent crypto-shredding. It builds on prior art, including
+Conduktor Gateway (Kafka), the Axon and Akka event-sourcing libraries, Cossack
+Labs Acra, Skyflow, the DuckDB `privacy` extension and VCrypt (CWI, 2025).
+What it adds is ready-to-use per-subject erasure for the lakehouse, whichever
+engine queries it.
 
 ## Contributing
 
@@ -136,11 +227,9 @@ and every dependency is checked for licences and advisories
 ## Security
 
 Please report vulnerabilities privately: see [SECURITY.md](SECURITY.md).
-The cryptographic design has not yet been independently reviewed.
-
-Release files come with SHA-256 checksums, SBOMs and signed build provenance;
-[docs/releasing.md](docs/releasing.md#4-verifying-a-download) shows how to
-verify a download.
+Release files come with SHA-256 checksums, SBOMs and signed build
+provenance; [docs/releasing.md](docs/releasing.md#4-verifying-a-download)
+shows how to verify a download.
 
 ## Licence
 
