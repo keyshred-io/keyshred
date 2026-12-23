@@ -28,6 +28,18 @@ pub const KS_ERR_LEGAL_HOLD: i32 = 8;
 pub const KS_ERR_CONFIG: i32 = 9;
 /// The key store, KMS or audit log failed (including missing permissions).
 pub const KS_ERR_KEY_ACCESS: i32 = 10;
+/// A bulk legal-hold call changed some subjects, but others conflict or
+/// failed; see the per-subject outcomes.
+pub const KS_ERR_PARTIAL: i32 = 11;
+
+/// Bulk legal-hold outcome: the hold was placed or released.
+pub const KS_HOLD_CHANGED: i32 = 0;
+/// Bulk legal-hold outcome: nothing to do (already held, or not held).
+pub const KS_HOLD_UNCHANGED: i32 = 1;
+/// Bulk legal-hold outcome: the subject has this hold id with another reason.
+pub const KS_HOLD_CONFLICT: i32 = 2;
+/// Bulk legal-hold outcome: storage failed for this subject; retry.
+pub const KS_HOLD_FAILED: i32 = 3;
 
 /// Name of the subject column in the internal one-column batches. Starts
 /// with a NUL byte, so it cannot clash with a real column name.
@@ -684,6 +696,164 @@ pub unsafe extern "C" fn ks_legal_hold_release(
     }
 }
 
+/// Shared body of the bulk legal-hold functions.
+///
+/// # Safety
+/// As for `ks_legal_hold_place_many`.
+// The pointer and length pairs of the C functions it serves.
+#[allow(clippy::too_many_arguments)]
+unsafe fn hold_many(
+    client: *const KsClient,
+    subject_ids: *const KsBytes,
+    n: usize,
+    hold_id: *const u8,
+    hold_id_len: usize,
+    reason: *const u8,
+    reason_len: usize,
+    outcomes: *mut i32,
+    place: bool,
+) -> i32 {
+    use sdk::HoldOutcome;
+    guarded(|| {
+        if client.is_null() || (n > 0 && (subject_ids.is_null() || outcomes.is_null())) {
+            return invalid("client, subject ids and outcomes are required");
+        }
+        // SAFETY: live handle per the contract.
+        let c = unsafe { &*client };
+        // SAFETY: forwarded from the caller's contract.
+        let (hold_id, reason) = match unsafe {
+            (
+                text(hold_id, hold_id_len, "hold id"),
+                text(reason, reason_len, "reason"),
+            )
+        } {
+            (Ok(h), Ok(r)) => (h, r),
+            (Err(rc), _) | (_, Err(rc)) => return rc,
+        };
+        let mut subjects: Vec<&[u8]> = Vec::with_capacity(n);
+        if n > 0 {
+            // SAFETY: `subject_ids` points to `n` entries per the contract.
+            for item in unsafe { std::slice::from_raw_parts(subject_ids, n) } {
+                // SAFETY: each entry describes readable memory per the contract.
+                match unsafe { slice(item.data, item.len) } {
+                    Some(s) => subjects.push(s),
+                    None => return invalid("subject id is null"),
+                }
+            }
+        }
+        let report = match if place {
+            c.runtime
+                .block_on(c.client.place_legal_hold_many(&subjects, hold_id, reason))
+        } else {
+            c.runtime
+                .block_on(c.client.release_legal_hold_many(&subjects, hold_id, reason))
+        } {
+            Ok(r) => r,
+            Err(e) => return fail(e),
+        };
+        if n > 0 {
+            // SAFETY: `outcomes` points to `n` writable entries per the
+            // contract, and the report has one outcome per subject.
+            let out = unsafe { std::slice::from_raw_parts_mut(outcomes, n) };
+            for (slot, outcome) in out.iter_mut().zip(&report.outcomes) {
+                *slot = match outcome {
+                    HoldOutcome::Changed => KS_HOLD_CHANGED,
+                    HoldOutcome::Unchanged => KS_HOLD_UNCHANGED,
+                    HoldOutcome::Conflict => KS_HOLD_CONFLICT,
+                    HoldOutcome::Failed(_) => KS_HOLD_FAILED,
+                };
+            }
+        }
+        if report.is_complete() {
+            return KS_OK;
+        }
+        let first_failure = report.outcomes.iter().find_map(|o| match o {
+            HoldOutcome::Failed(m) => Some(m.as_str()),
+            _ => None,
+        });
+        set_error(&match first_failure {
+            Some(m) => format!(
+                "bulk hold incomplete: {}; first error: {m}",
+                report.summary()
+            ),
+            None => format!("bulk hold incomplete: {}", report.summary()),
+        });
+        KS_ERR_PARTIAL
+    })
+}
+
+/// Place legal hold `hold_id` on `n` subjects, for example everyone a legal
+/// matter covers. `outcomes` receives one `KS_HOLD_*` value per subject, in
+/// order. Returns `KS_OK` if every subject now has the hold, and
+/// `KS_ERR_PARTIAL` if some conflict or failed while the rest succeeded;
+/// calling again with the same arguments completes a partial run. Any other
+/// code means the call failed as a whole and `outcomes` is unspecified
+/// (holds may have been placed on some subjects: call again).
+///
+/// # Safety
+/// `client` must be a live handle; `subject_ids` must point to `n` readable
+/// `KsBytes` and `outcomes` to `n` writable `int32_t` (either may be null
+/// when `n` is 0); the hold id and reason pairs must be readable.
+#[no_mangle]
+pub unsafe extern "C" fn ks_legal_hold_place_many(
+    client: *const KsClient,
+    subject_ids: *const KsBytes,
+    n: usize,
+    hold_id: *const u8,
+    hold_id_len: usize,
+    reason: *const u8,
+    reason_len: usize,
+    outcomes: *mut i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    unsafe {
+        hold_many(
+            client,
+            subject_ids,
+            n,
+            hold_id,
+            hold_id_len,
+            reason,
+            reason_len,
+            outcomes,
+            true,
+        )
+    }
+}
+
+/// Release legal hold `hold_id` on `n` subjects, for example when a matter
+/// closes; other holds stay. Outcomes and return codes as for
+/// `ks_legal_hold_place_many`.
+///
+/// # Safety
+/// As for `ks_legal_hold_place_many`.
+#[no_mangle]
+pub unsafe extern "C" fn ks_legal_hold_release_many(
+    client: *const KsClient,
+    subject_ids: *const KsBytes,
+    n: usize,
+    hold_id: *const u8,
+    hold_id_len: usize,
+    reason: *const u8,
+    reason_len: usize,
+    outcomes: *mut i32,
+) -> i32 {
+    // SAFETY: forwarded from this function's contract.
+    unsafe {
+        hold_many(
+            client,
+            subject_ids,
+            n,
+            hold_id,
+            hold_id_len,
+            reason,
+            reason_len,
+            outcomes,
+            false,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -885,6 +1055,103 @@ mod tests {
         let (plain, erased) = decrypt(f.client, "email", &subjects, &cts).unwrap();
         assert_eq!(erased, vec![1, 0, 1]);
         assert!(plain[0].is_empty() && plain[2].is_empty());
+    }
+
+    #[test]
+    fn bulk_holds() {
+        let f = open();
+        let call = |place: bool, subjects: &[&[u8]], reason: &[u8]| {
+            let s = bytes(subjects);
+            let mut out = vec![-1; subjects.len()];
+            let hold_id = b"L-17";
+            let f_ = if place {
+                ks_legal_hold_place_many
+            } else {
+                ks_legal_hold_release_many
+            };
+            let rc = unsafe {
+                f_(
+                    f.client,
+                    s.as_ptr(),
+                    s.len(),
+                    hold_id.as_ptr(),
+                    hold_id.len(),
+                    reason.as_ptr(),
+                    reason.len(),
+                    out.as_mut_ptr(),
+                )
+            };
+            (rc, out)
+        };
+        let forget = |subject: &[u8]| {
+            let mut cert = ptr::null_mut();
+            let why = b"erasure request";
+            let rc = unsafe {
+                ks_forget(
+                    f.client,
+                    subject.as_ptr(),
+                    subject.len(),
+                    why.as_ptr(),
+                    why.len(),
+                    &mut cert,
+                )
+            };
+            unsafe { ks_string_free(cert) };
+            rc
+        };
+        let (c, u, k) = (KS_HOLD_CHANGED, KS_HOLD_UNCHANGED, KS_HOLD_CONFLICT);
+
+        assert_eq!(
+            call(true, &[b"1", b"2"], b"litigation"),
+            (KS_OK, vec![c, c])
+        );
+        assert_eq!(forget(b"2"), KS_ERR_LEGAL_HOLD);
+        // Re-running is a no-op; subject 3 is new.
+        assert_eq!(
+            call(true, &[b"1", b"2", b"3"], b"litigation"),
+            (KS_OK, vec![u, u, c])
+        );
+        // Another reason conflicts on held subjects; the new one succeeds.
+        let (rc, out) = call(true, &[b"1", b"4"], b"other");
+        assert_eq!((rc, out), (KS_ERR_PARTIAL, vec![k, c]));
+        assert!(last_error().contains("conflicts 1"), "{}", last_error());
+
+        assert_eq!(
+            call(false, &[b"1", b"2", b"3", b"4", b"5"], b"settled"),
+            (KS_OK, vec![c, c, c, c, u])
+        );
+        assert_eq!(forget(b"2"), KS_OK);
+
+        // Empty list: nothing to do; invalid hold id: whole call fails.
+        assert_eq!(call(true, &[], b"litigation"), (KS_OK, vec![]));
+        let s = bytes(&[b"1"]);
+        let mut out = [-1];
+        let rc = unsafe {
+            ks_legal_hold_place_many(
+                f.client,
+                s.as_ptr(),
+                1,
+                b"".as_ptr(),
+                0,
+                b"r".as_ptr(),
+                1,
+                out.as_mut_ptr(),
+            )
+        };
+        assert_eq!((rc, out), (KS_ERR_INVALID_ARGUMENT, [-1]));
+        let rc = unsafe {
+            ks_legal_hold_place_many(
+                f.client,
+                s.as_ptr(),
+                1,
+                b"L-1".as_ptr(),
+                3,
+                b"r".as_ptr(),
+                1,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, KS_ERR_INVALID_ARGUMENT);
     }
 
     #[test]

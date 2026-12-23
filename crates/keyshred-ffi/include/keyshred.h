@@ -33,6 +33,7 @@ extern "C" {
 #define KS_ERR_LEGAL_HOLD 8         /* the subject is on legal hold */
 #define KS_ERR_CONFIG 9             /* invalid configuration, table or column */
 #define KS_ERR_KEY_ACCESS 10        /* key store, KMS or audit log failed (or no permission) */
+#define KS_ERR_PARTIAL 11           /* bulk hold: some subjects conflict or failed, the rest succeeded */
 #define KS_ERR_INTERNAL 99
 
 /* Library version, e.g. "0.1.0". */
@@ -157,6 +158,34 @@ int32_t ks_legal_hold_release(const ks_client *client,
                               const uint8_t *hold_id, size_t hold_id_len,
                               const uint8_t *reason, size_t reason_len,
                               int32_t *changed);
+
+/* Per-subject outcomes of the bulk legal-hold functions. */
+#define KS_HOLD_CHANGED 0     /* placed, or released */
+#define KS_HOLD_UNCHANGED 1   /* already had the hold, or did not have it */
+#define KS_HOLD_CONFLICT 2    /* has this hold id with a different reason */
+#define KS_HOLD_FAILED 3      /* storage failed for this subject: call again */
+
+/* Place or release one legal hold id on n subjects, for example everyone a
+ * legal matter covers. outcomes (n entries, caller-allocated) receives one
+ * KS_HOLD_* value per subject, in order; up to 16 subjects are written at
+ * once. Returns KS_OK if every subject succeeded, KS_ERR_PARTIAL if some
+ * conflict or failed (ks_last_error has the counts and the first error).
+ * Each subject succeeds or fails on its own and the calls are idempotent,
+ * so calling again with the same arguments completes a partial run. Any
+ * other return code means the call failed as a whole: outcomes is
+ * unspecified and some subjects may have changed, so call again. The audit
+ * log gets two entries per call (bulk_started, bulk_done with counts), not
+ * one per subject. subject_ids and outcomes may be NULL when n is 0. */
+int32_t ks_legal_hold_place_many(const ks_client *client,
+                                 const ks_bytes *subject_ids, size_t n,
+                                 const uint8_t *hold_id, size_t hold_id_len,
+                                 const uint8_t *reason, size_t reason_len,
+                                 int32_t *outcomes);
+int32_t ks_legal_hold_release_many(const ks_client *client,
+                                   const ks_bytes *subject_ids, size_t n,
+                                   const uint8_t *hold_id, size_t hold_id_len,
+                                   const uint8_t *reason, size_t reason_len,
+                                   int32_t *outcomes);
 
 #ifdef __cplusplus
 }
