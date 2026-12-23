@@ -40,7 +40,7 @@ arrow-array = "60"
 arrow-schema = "60"
 # HMAC-SHA256 for pseudonymous subject hashes in audit, holds and certificates
 # (RustCrypto; 0.12 matches sha2 0.10).
-hmac = "0.12"
+hmac = "0.13"
 # YAML policy files (pure Rust, maintained; serde_yaml is deprecated).
 serde-saphyr = "3"
 # Python bindings (python/): PyO3, and pyo3-arrow for the Arrow PyCapsule
