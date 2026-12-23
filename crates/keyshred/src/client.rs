@@ -82,7 +82,10 @@ impl BulkHoldReport {
             .all(|o| matches!(o, HoldOutcome::Changed | HoldOutcome::Unchanged))
     }
 
-    fn summary(&self) -> String {
+    /// The counts as one line, for example
+    /// `changed 3, unchanged 1, conflicts 0, failed 0`, as written to the
+    /// audit log's `bulk_done` entry.
+    pub fn summary(&self) -> String {
         format!(
             "changed {}, unchanged {}, conflicts {}, failed {}",
             self.count(&HoldOutcome::Changed),
