@@ -44,10 +44,10 @@ jobs:
           ${{ fromJSON((github.event_name != 'push' || startsWith(github.ref, 'refs/tags/'))
           && '[{"os": "macos-latest", "python": "3.14"}]' || '[]') }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
       - name: Licence copies match the repository
@@ -76,14 +76,14 @@ jobs:
           - { runner: macos-latest, target: aarch64-apple-darwin }
           - { runner: windows-latest, target: x64 }
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: PyO3/maturin-action@v1
         with:
           working-directory: python
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux || 'auto' }}
           args: --release --out dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: wheel-${{ matrix.runner }}-${{ matrix.target }}
           path: python/dist
@@ -95,13 +95,13 @@ jobs:
       startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: PyO3/maturin-action@v1
         with:
           working-directory: python
           command: sdist
           args: --out dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: sdist
           path: python/dist
@@ -116,7 +116,7 @@ jobs:
     permissions:
       id-token: write # PyPI Trusted Publishing (OIDC); no stored API token
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
