@@ -102,6 +102,31 @@ done:
     return failed;
 }
 
+/* A minimal C Data Interface producer: an empty int64 column, not a struct,
+ * so ks_decrypt_from_metadata must refuse it, and must still release it. */
+static int released_schema, released_array;
+static void release_schema(struct ArrowSchema *s) { released_schema++; s->release = NULL; }
+static void release_array(struct ArrowArray *a) { released_array++; a->release = NULL; }
+
+static int arrow_input_is_moved(const ks_client *client) {
+    const void *buffers[2] = {NULL, NULL};
+    struct ArrowSchema schema = {"l", "x", NULL, 0, 0, NULL, NULL, release_schema, NULL};
+    struct ArrowArray array = {0, 0, 0, 2, 0, buffers, NULL, NULL, release_array, NULL};
+    struct ArrowSchema out_schema;
+    struct ArrowArray out_array;
+    const char *purpose = "smoke";
+    int32_t rc = ks_decrypt_from_metadata(client, &array, &schema,
+                                          (const uint8_t *)purpose, strlen(purpose),
+                                          &out_array, &out_schema, NULL, 0);
+    if (rc != KS_ERR_INVALID_ARGUMENT || schema.release != NULL || array.release != NULL ||
+        released_schema != 1 || released_array != 1) {
+        fprintf(stderr, "ks_decrypt_from_metadata: rc %d, released %d/%d\n",
+                rc, released_schema, released_array);
+        return 1;
+    }
+    return 0;
+}
+
 static int bulk_holds(const char *dir) {
     ks_client *client = NULL;
     const char *subjects[N_SUBJECTS] = {"4711", "4712", "4713"};
@@ -151,6 +176,7 @@ static int bulk_holds(const char *dir) {
         fprintf(stderr, "ks_client_open_existing failed: %s\n", ks_last_error());
         return 1;
     }
+    if (arrow_input_is_moved(client)) goto done;
     if (bulk(client, 1, subjects, N_SUBJECTS, "litigation", KS_OK, changed)) goto done;
     /* The same call again changes nothing. */
     if (bulk(client, 1, subjects, N_SUBJECTS, "litigation", KS_OK, unchanged)) goto done;

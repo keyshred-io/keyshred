@@ -19,6 +19,43 @@
 extern "C" {
 #endif
 
+/* The Arrow C Data Interface, as defined by the Arrow specification
+ * (https://arrow.apache.org/docs/format/CDataInterface.html). The guard
+ * lets this header coexist with Arrow's, DuckDB's or nanoarrow's copy. */
+#ifndef ARROW_C_DATA_INTERFACE
+#define ARROW_C_DATA_INTERFACE
+
+#define ARROW_FLAG_DICTIONARY_ORDERED 1
+#define ARROW_FLAG_NULLABLE 2
+#define ARROW_FLAG_MAP_KEYS_SORTED 4
+
+struct ArrowSchema {
+    const char *format;
+    const char *name;
+    const char *metadata;
+    int64_t flags;
+    int64_t n_children;
+    struct ArrowSchema **children;
+    struct ArrowSchema *dictionary;
+    void (*release)(struct ArrowSchema *);
+    void *private_data;
+};
+
+struct ArrowArray {
+    int64_t length;
+    int64_t null_count;
+    int64_t offset;
+    int64_t n_buffers;
+    int64_t n_children;
+    const void **buffers;
+    struct ArrowArray **children;
+    struct ArrowArray *dictionary;
+    void (*release)(struct ArrowArray *);
+    void *private_data;
+};
+
+#endif /* ARROW_C_DATA_INTERFACE */
+
 #define KS_DEK_LEN 32
 #define KS_KEY_ID_LEN 16
 
@@ -144,6 +181,32 @@ int32_t ks_decrypt_batch(const ks_client *client,
                          const uint8_t *purpose, size_t purpose_len,
                          const ks_bytes *subjects, const ks_bytes *ciphertexts,
                          size_t n, ks_result **out);
+
+/* Decrypt a whole record batch written by encrypt (from Rust, Python or
+ * C), using the table name and subject column in its schema metadata
+ * (keyshred.table, keyshred.subject), so no policy is needed. The batch
+ * crosses as an Arrow C Data Interface struct array: the form DuckDB,
+ * pyarrow and nanoarrow export a record batch in.
+ *
+ * *array and *schema are always moved in: after the call their release is
+ * NULL, whether it succeeded or not; do not release them. On success
+ * *out_array and *out_schema hold the decrypted batch (other metadata
+ * kept; the keyshred.* metadata is removed once no column is encrypted);
+ * release each with its release callback. Their previous contents
+ * are overwritten, not released. Decrypted values are plaintext in those
+ * buffers and are not overwritten on release.
+ *
+ * erased, if not NULL, needs erased_len = the number of rows and receives 1
+ * where a protected value was present but its subject's key has been
+ * destroyed (the value is now null), else 0. purpose (non-empty) goes to
+ * the audit log. Columns without KeyShred metadata are returned unchanged;
+ * a batch with no encrypted column uses no key. */
+int32_t ks_decrypt_from_metadata(const ks_client *client,
+                                 struct ArrowArray *array, struct ArrowSchema *schema,
+                                 const uint8_t *purpose, size_t purpose_len,
+                                 struct ArrowArray *out_array,
+                                 struct ArrowSchema *out_schema,
+                                 uint8_t *erased, size_t erased_len);
 
 /* View a result without copying: value i is data[offsets[i] .. offsets[i+1]]
  * (offsets has n + 1 entries). erased has n flags (1 = erased) for decrypt

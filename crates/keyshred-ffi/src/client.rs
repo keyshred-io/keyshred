@@ -11,7 +11,8 @@
 
 use crate::{guarded, slice, KS_ERR_AUTHENTICATION_FAILED, KS_ERR_INTERNAL};
 use crate::{KS_ERR_INVALID_ARGUMENT, KS_ERR_RNG, KS_OK};
-use arrow_array::{Array, ArrayRef, BinaryArray, LargeBinaryArray, RecordBatch};
+use arrow_array::ffi::{from_ffi, FFI_ArrowArray, FFI_ArrowSchema};
+use arrow_array::{Array, ArrayRef, BinaryArray, LargeBinaryArray, RecordBatch, StructArray};
 use arrow_schema::{DataType, Field, Schema};
 use sdk::{Client, ClientConfig, Error, Policy, TablePolicy};
 use std::cell::RefCell;
@@ -798,6 +799,130 @@ pub unsafe extern "C" fn ks_legal_hold_release(
             false,
         )
     }
+}
+
+/// Import a record batch exported through the Arrow C Data Interface as a
+/// struct array, with its schema metadata.
+///
+/// # Safety
+/// `array` and `schema` must be valid C Data Interface structs; they are
+/// moved out (their release callbacks become null).
+unsafe fn import_batch(
+    array: *mut FFI_ArrowArray,
+    schema: *mut FFI_ArrowSchema,
+) -> Result<RecordBatch, i32> {
+    // SAFETY: valid per the contract; from_raw moves them and leaves the
+    // caller's structs marked released.
+    let (array, schema) = unsafe {
+        (
+            FFI_ArrowArray::from_raw(array),
+            FFI_ArrowSchema::from_raw(schema),
+        )
+    };
+    if array.is_released() || schema.release().is_none() {
+        return Err(invalid("array or schema is already released"));
+    }
+    let bad = |e: arrow_schema::ArrowError| invalid(&format!("invalid Arrow input: {e}"));
+    let arrow_schema = Schema::try_from(&schema)
+        .map_err(|_| invalid("the Arrow schema must be a struct (a record batch)"))?;
+    // SAFETY: the structs follow the C Data Interface per the contract.
+    let data = unsafe { from_ffi(array, &schema) }.map_err(bad)?;
+    // The buffers come from the caller: check them before reading.
+    data.validate_full().map_err(bad)?;
+    let rows = StructArray::from(data);
+    if rows.null_count() > 0 {
+        return Err(invalid("the record batch struct must have no null rows"));
+    }
+    RecordBatch::try_new(Arc::new(arrow_schema), rows.columns().to_vec()).map_err(bad)
+}
+
+/// Decrypt a record batch written by `encrypt` (from any language), using
+/// the table name and subject column in its schema metadata, so no policy is
+/// needed. The batch crosses as an Arrow C Data Interface struct array, the
+/// form DuckDB, pyarrow and nanoarrow export a record batch in.
+///
+/// `*array` and `*schema` are always moved in: after the call their release
+/// callbacks are null, whether it succeeded or not, and the caller must not
+/// release them. On success `*out_array` and `*out_schema` hold the
+/// decrypted batch (other metadata kept; the `keyshred.*` metadata is
+/// removed once no column is encrypted); release each with its own
+/// `release` callback. Decrypted values are plaintext in those buffers and
+/// are not overwritten on release. `erased`, if not null, must have
+/// `erased_len` = the number of rows and receives 1 where a protected value
+/// was present but its subject's key has been destroyed (that value is
+/// null), else 0. `purpose` (non-empty) is written to the audit log.
+///
+/// # Safety
+/// `client` must be a live handle; `array` and `schema` valid C Data
+/// Interface structs or null; `out_array` and `out_schema` writable (their
+/// previous contents are overwritten, not released); `purpose` readable;
+/// `erased` null or writable for `erased_len` bytes.
+// The pointer and length pairs of the C interface.
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "C" fn ks_decrypt_from_metadata(
+    client: *const KsClient,
+    array: *mut FFI_ArrowArray,
+    schema: *mut FFI_ArrowSchema,
+    purpose: *const u8,
+    purpose_len: usize,
+    out_array: *mut FFI_ArrowArray,
+    out_schema: *mut FFI_ArrowSchema,
+    erased: *mut u8,
+    erased_len: usize,
+) -> i32 {
+    guarded(|| {
+        if array.is_null() || schema.is_null() {
+            return invalid("array and schema are required");
+        }
+        // Move the input in first, so it is released on every path below.
+        // SAFETY: forwarded from this function's contract.
+        let batch = unsafe { import_batch(array, schema) };
+        if client.is_null() || out_array.is_null() || out_schema.is_null() {
+            return invalid("client, out_array and out_schema are required");
+        }
+        let batch = match batch {
+            Ok(b) => b,
+            Err(rc) => return rc,
+        };
+        if !erased.is_null() && erased_len != batch.num_rows() {
+            return invalid("erased_len must equal the number of rows");
+        }
+        // SAFETY: forwarded from this function's contract.
+        let purpose = match unsafe { text(purpose, purpose_len, "purpose") } {
+            Ok(p) => p,
+            Err(rc) => return rc,
+        };
+        // SAFETY: live handle per the contract.
+        let c = unsafe { &*client };
+        let result = match c
+            .runtime
+            .block_on(c.client.decrypt_from_metadata(&batch, purpose))
+        {
+            Ok(r) => r,
+            Err(e) => return fail(e),
+        };
+        let c_schema = match FFI_ArrowSchema::try_from(result.batch.schema().as_ref()) {
+            Ok(s) => s,
+            Err(_) => return fail(Error::Internal("cannot export the result schema")),
+        };
+        let c_array = FFI_ArrowArray::new(&StructArray::from(result.batch).to_data());
+        if !erased.is_null() {
+            // SAFETY: writable for `erased_len` bytes, which equals the row
+            // count, checked above.
+            let out = unsafe { std::slice::from_raw_parts_mut(erased, erased_len) };
+            for (slot, flag) in out.iter_mut().zip(result.erased.iter()) {
+                *slot = u8::from(flag == Some(true));
+            }
+        }
+        // SAFETY: writable per the contract; previous contents are not
+        // dropped, as they may be uninitialised.
+        unsafe {
+            std::ptr::write(out_array, c_array);
+            std::ptr::write(out_schema, c_schema);
+        }
+        KS_OK
+    })
 }
 
 /// Hand `text` to C as a library-owned NUL-terminated string in `*out`.
@@ -1712,6 +1837,173 @@ mod tests {
             unsafe { ks_client_init(ptr::null(), ptr::null_mut(), ptr::null_mut()) },
             KS_ERR_INVALID_ARGUMENT
         );
+    }
+
+    #[test]
+    fn decrypt_from_metadata_over_the_c_data_interface() {
+        use arrow_array::{Int64Array, StringArray};
+        let f = open();
+        let c = unsafe { &*f.client };
+        let plain = RecordBatch::try_from_iter([
+            (
+                "customer_id",
+                Arc::new(Int64Array::from(vec![1, 2, 3])) as ArrayRef,
+            ),
+            (
+                "email",
+                Arc::new(StringArray::from(vec![
+                    Some("a@example.com"),
+                    None,
+                    Some("c@example.com"),
+                ])),
+            ),
+            ("amount", Arc::new(Int64Array::from(vec![10, 20, 30]))),
+        ])
+        .unwrap();
+        let policy = Policy::from_yaml(
+            "version: 1\ntables:\n  customers:\n    subject: customer_id\n    encrypt: [email]\n",
+        )
+        .unwrap();
+        let safe = c
+            .runtime
+            .block_on(c.client.encrypt(&plain, &policy, "customers"))
+            .unwrap();
+
+        // Export as a C caller would hand it in.
+        let export = |b: &RecordBatch| {
+            (
+                FFI_ArrowArray::new(&StructArray::from(b.clone()).to_data()),
+                FFI_ArrowSchema::try_from(b.schema().as_ref()).unwrap(),
+            )
+        };
+        let call = |b: &RecordBatch, purpose: &[u8], erased: &mut [u8]| {
+            let (mut a, mut s) = export(b);
+            let (mut oa, mut os) = (FFI_ArrowArray::empty(), FFI_ArrowSchema::empty());
+            let rc = unsafe {
+                ks_decrypt_from_metadata(
+                    f.client,
+                    &mut a,
+                    &mut s,
+                    purpose.as_ptr(),
+                    purpose.len(),
+                    &mut oa,
+                    &mut os,
+                    erased.as_mut_ptr(),
+                    erased.len(),
+                )
+            };
+            // The input is always moved in.
+            assert!(a.is_released() && s.release().is_none());
+            if rc != KS_OK {
+                return Err(rc);
+            }
+            let schema = Schema::try_from(&os).unwrap();
+            let data = unsafe { from_ffi(oa, &os) }.unwrap();
+            let rows = StructArray::from(data);
+            Ok(RecordBatch::try_new(Arc::new(schema), rows.columns().to_vec()).unwrap())
+        };
+
+        let mut erased = [9u8; 3];
+        let back = call(&safe, b"support case 1", &mut erased).unwrap();
+        assert_eq!(back.column(1).as_ref(), plain.column(1).as_ref());
+        assert_eq!(back.column(2).as_ref(), plain.column(2).as_ref());
+        // Nothing is encrypted any more, so the KeyShred metadata is gone.
+        assert!(!back.schema().metadata().contains_key("keyshred.table"));
+        assert!(!back
+            .schema()
+            .field(1)
+            .metadata()
+            .contains_key("keyshred.encryption"));
+        assert_eq!(erased, [0, 0, 0]);
+
+        // Forget subject 3: its value comes back null and flagged.
+        let mut cert = ptr::null_mut();
+        let why = b"erasure request";
+        assert_eq!(
+            unsafe {
+                ks_forget(
+                    f.client,
+                    b"3".as_ptr(),
+                    1,
+                    why.as_ptr(),
+                    why.len(),
+                    &mut cert,
+                )
+            },
+            KS_OK
+        );
+        unsafe { ks_string_free(cert) };
+        let back = call(&safe, b"support case 2", &mut erased).unwrap();
+        assert_eq!(erased, [0, 0, 1]);
+        let email = back
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(email.value(0), "a@example.com");
+        assert!(email.is_null(2));
+
+        // Errors: empty purpose, wrong erased length, no KeyShred metadata.
+        assert_eq!(
+            call(&safe, b"", &mut erased).unwrap_err(),
+            KS_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            call(&safe, b"case", &mut [0u8; 2]).unwrap_err(),
+            KS_ERR_INVALID_ARGUMENT
+        );
+        assert!(last_error().contains("erased_len"), "{}", last_error());
+        let mut tampered = (*safe.schema()).clone();
+        tampered.metadata.clear();
+        let stripped = RecordBatch::try_new(Arc::new(tampered), safe.columns().to_vec()).unwrap();
+        let unprotected = call(&stripped, b"case", &mut erased);
+        assert!(
+            matches!(
+                unprotected,
+                Err(KS_ERR_CONFIG) | Err(KS_ERR_INVALID_ARGUMENT)
+            ),
+            "{unprotected:?}: {}",
+            last_error()
+        );
+
+        // A non-struct array is refused and still moved in.
+        let (mut a, mut s) = (
+            FFI_ArrowArray::new(&Int64Array::from(vec![1]).to_data()),
+            FFI_ArrowSchema::try_from(&DataType::Int64).unwrap(),
+        );
+        let (mut oa, mut os) = (FFI_ArrowArray::empty(), FFI_ArrowSchema::empty());
+        let rc = unsafe {
+            ks_decrypt_from_metadata(
+                f.client,
+                &mut a,
+                &mut s,
+                b"case".as_ptr(),
+                4,
+                &mut oa,
+                &mut os,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(rc, KS_ERR_INVALID_ARGUMENT);
+        assert!(a.is_released() && s.release().is_none());
+        // A null client still releases the input.
+        let (mut a, mut s) = export(&safe);
+        let rc = unsafe {
+            ks_decrypt_from_metadata(
+                ptr::null(),
+                &mut a,
+                &mut s,
+                b"case".as_ptr(),
+                4,
+                &mut oa,
+                &mut os,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(rc, KS_ERR_INVALID_ARGUMENT);
+        assert!(a.is_released() && s.release().is_none());
     }
 
     #[test]
