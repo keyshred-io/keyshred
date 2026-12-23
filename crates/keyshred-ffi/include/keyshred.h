@@ -159,6 +159,14 @@ int32_t ks_legal_hold_release(const ks_client *client,
                               const uint8_t *reason, size_t reason_len,
                               int32_t *changed);
 
+/* A subject's legal holds as JSON in *holds: an array sorted by hold id,
+ * each element {"hold_id", "reason", "actor", "placed_at" (RFC 3339, UTC)};
+ * "[]" if none. Free it with ks_string_free. Not recorded in the audit log;
+ * the JSON never contains the subject id. */
+int32_t ks_legal_holds(const ks_client *client,
+                       const uint8_t *subject_id, size_t subject_id_len,
+                       char **holds);
+
 /* Per-subject outcomes of the bulk legal-hold functions. */
 #define KS_HOLD_CHANGED 0     /* placed, or released */
 #define KS_HOLD_UNCHANGED 1   /* already had the hold, or did not have it */

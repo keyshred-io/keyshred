@@ -2,8 +2,8 @@
  * Copyright 2026 DataToGo Limited
  * SPDX-License-Identifier: Apache-2.0
  *
- * Smoke test: link libkeyshred.a from C, round-trip one value, then place
- * and release a legal hold on several subjects with a local development
+ * Smoke test: link libkeyshred.a from C, round-trip one value, then place,
+ * list and release a legal hold on several subjects with a local development
  * client in the empty folder given as the only argument.
  * Run by scripts/ffi-smoke.sh and in CI.
  */
@@ -61,6 +61,19 @@ static int32_t forget(const ks_client *client, const char *subject) {
     return rc;
 }
 
+/* Returns 1 if the subject's hold list JSON contains needle. */
+static int holds_contain(const ks_client *client, const char *subject, const char *needle) {
+    char *holds = NULL;
+    int found;
+    if (ks_legal_holds(client, (const uint8_t *)subject, strlen(subject), &holds) != KS_OK) {
+        fprintf(stderr, "ks_legal_holds failed: %s\n", ks_last_error());
+        return -1;
+    }
+    found = strstr(holds, needle) != NULL;
+    ks_string_free(holds);
+    return found;
+}
+
 static int bulk_holds(const char *dir) {
     ks_client *client = NULL;
     const char *subjects[N_SUBJECTS] = {"4711", "4712", "4713"};
@@ -84,9 +97,17 @@ static int bulk_holds(const char *dir) {
         fprintf(stderr, "forget of a held subject was not refused\n");
         goto done;
     }
+    if (holds_contain(client, "4712", "\"hold_id\":\"L-17\"") != 1) {
+        fprintf(stderr, "ks_legal_holds does not list L-17\n");
+        goto done;
+    }
     /* Another reason conflicts on 4711; 4714 is placed anyway. */
     if (bulk(client, 1, overlap, 2, "other matter", KS_ERR_PARTIAL, conflict)) goto done;
     if (bulk(client, 0, all, N_SUBJECTS + 1, "settled", KS_OK, changed)) goto done;
+    if (holds_contain(client, "4712", "L-17") != 0) {
+        fprintf(stderr, "ks_legal_holds still lists a released hold\n");
+        goto done;
+    }
     if (forget(client, "4712") != KS_OK) {
         fprintf(stderr, "forget after release failed: %s\n", ks_last_error());
         goto done;
