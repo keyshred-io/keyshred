@@ -78,6 +78,13 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+/// Whether `token` appears in `text` as a whole word, not as part of a longer
+/// run of letters and digits such as a random hex hash or key id.
+fn holds_token(text: &str, token: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word == token)
+}
+
 fn all_bytes(dir: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -165,7 +172,7 @@ async fn forget_turns_values_into_erased_nulls() {
     assert_eq!(cert.outcome, ErasureOutcome::KeyDestroyed);
     assert!(cert.key_id.is_some());
     assert!(
-        !cert.to_json().contains("4711\""),
+        !holds_token(&cert.to_json(), "4711"),
         "no subject id in certificate"
     );
 

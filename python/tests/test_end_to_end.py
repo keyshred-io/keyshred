@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """End to end: encrypt, write Parquet, forget a subject, read back erased."""
 
+import json
 import os
+import re
 import secrets
 
 import pyarrow as pa
@@ -61,7 +63,8 @@ def test_parquet_round_trip_and_forget(ks, policy, tmp_path):
     cert = ks.forget(4711, reason="erasure request 2026-001")
     assert cert["format"] == "keyshred-erasure-certificate"
     assert cert["outcome"] == "key_destroyed"
-    assert "4711" not in repr(cert.get("subject_hash"))
+    # Whole token only: a 64-digit hex hash may contain 4711 by chance.
+    assert not re.search(r"\b4711\b", json.dumps(cert)), cert
 
     after = ks.decrypt(
         pq.read_table(path), policy, table_name="customers", purpose="pytest", erased_column="erased"
