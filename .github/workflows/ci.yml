@@ -27,11 +27,15 @@ jobs:
         # main alike, sending false failures. So macOS runs only on release
         # tags, manual runs and the weekly schedule. To test a branch on
         # macOS: gh workflow run ci.yml --ref <branch>
+        # Pinned to macos-15 (Apple silicon), not macos-latest: since November
+        # 2026 the macos-latest (macOS 26) arm64 pool is short and jobs are
+        # often cancelled unacquired. The same pin is in python.yml and
+        # release.yml; move all three together.
         os: >-
           ${{ fromJSON((github.event_name == 'schedule'
           || github.event_name == 'workflow_dispatch'
           || startsWith(github.ref, 'refs/tags/'))
-          && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
+          && '["ubuntu-latest", "macos-15"]' || '["ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
