@@ -58,7 +58,10 @@ def test_customers_example(tmp_path):
     assert row["erased"] is False
 
     cert = json.loads(run(tmp_path, "forget.py", "4711", "--reason", "erasure request 2026-001"))
-    assert cert["outcome"] == "key_destroyed" and "4711" not in json.dumps(cert)
+    assert cert["outcome"] == "key_destroyed"
+    # A whole-token search: the certificate's random hex (hashes, key id)
+    # may contain the digits 4711 by chance.
+    assert not re.search(r"\b4711\b", json.dumps(cert)), cert
 
     row = admin_row(tmp_path)
     assert row["erased"] is True and row["email"] is None and row["name"] is None

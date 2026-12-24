@@ -33,6 +33,13 @@ fn stdout(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
 
+/// Whether `token` appears in `text` as a whole word, not as part of a longer
+/// run of letters and digits such as a random hex hash or key id.
+fn holds_token(text: &str, token: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word == token)
+}
+
 fn stderr(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
 }
@@ -155,7 +162,7 @@ fn forget_destroys_keys_and_respects_holds() {
     assert_eq!(cert["actor"], "cli:test-operator");
     assert_eq!(cert["reason"], "erasure request 1");
     assert!(
-        !stdout(&done).contains("4711"),
+        !holds_token(&stdout(&done), "4711"),
         "the certificate never holds the subject id"
     );
     assert!(!has_key(&dir, b"4711"));
