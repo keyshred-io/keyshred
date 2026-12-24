@@ -47,9 +47,12 @@ Actions only):
 
 Not required, on purpose:
 
-- **macOS jobs.** Hosted macOS runners are scarce and can queue for half an
-  hour or more; they still run on every pull request and weekly. Wait for
-  them when a change is platform-specific (workflows, FFI, build scripts).
+- **macOS jobs.** Hosted macOS runners are scarce: on pull requests they
+  were often cancelled unacquired after 15 minutes, which reported false
+  failures. macOS therefore runs after merge on `main`, on release tags, on
+  manual runs and weekly, but not on pull requests. For a platform-specific
+  change (workflows, FFI, build scripts), test the branch on macOS before
+  merging with `gh workflow run ci.yml --ref <branch>` (and `python.yml`).
 - **Fuzz jobs.** They run only when fuzzed code changes, and a required check
   that never runs would block every other pull request.
 
@@ -111,9 +114,10 @@ the files already there.
    scripts/release-check.sh v0.1.0
    ```
 
-2. **Merge** that pull request once its checks pass, then wait for the macOS
-   jobs on `main`'s weekly or manual run if the release changed anything
-   platform-specific.
+2. **Merge** that pull request once its checks pass, then wait for the CI
+   and Python runs on `main` after the merge to pass, macOS included. If
+   macOS runners were unavailable, rerun them before tagging:
+   `gh run rerun --failed <run id>`.
 3. **Tag** the merge commit on `main` and push the tag (admins only):
 
    ```bash
