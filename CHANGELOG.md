@@ -4,7 +4,7 @@ All notable changes to KeyShred. Versions follow [semantic versioning](https://s
 while the major version is 0, any minor release may change the API or the
 draft encryption format.
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-12-26)
 
 The first working release: a Python job can encrypt personal columns at
 ingest, tools without keys see ciphertext, authorised readers decrypt with a
