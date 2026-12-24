@@ -74,8 +74,10 @@ jobs:
         include:
           - { runner: ubuntu-latest, target: x86_64, manylinux: "2_28" }
           - { runner: ubuntu-latest, target: aarch64, manylinux: "2_28" }
-          - { runner: macos-latest, target: x86_64-apple-darwin }
-          - { runner: macos-latest, target: aarch64-apple-darwin }
+          # One macOS job builds both wheels (Apple silicon, then Intel
+          # cross-compiled): hosted macOS runners are scarce, and a second
+          # macOS job was often cancelled unacquired.
+          - { runner: macos-latest, target: aarch64-apple-darwin, cross: x86_64-apple-darwin }
           - { runner: windows-latest, target: x64 }
     steps:
       - uses: actions/checkout@v7
@@ -84,6 +86,12 @@ jobs:
           working-directory: python
           target: ${{ matrix.target }}
           manylinux: ${{ matrix.manylinux || 'auto' }}
+          args: --release --out dist
+      - uses: PyO3/maturin-action@v1
+        if: matrix.cross
+        with:
+          working-directory: python
+          target: ${{ matrix.cross }}
           args: --release --out dist
       - uses: actions/upload-artifact@v7
         with:
