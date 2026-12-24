@@ -44,7 +44,7 @@ jobs:
           ${{ fromJSON((github.event_name == 'schedule'
           || github.event_name == 'workflow_dispatch'
           || startsWith(github.ref, 'refs/tags/'))
-          && '[{"os": "macos-latest", "python": "3.14"}]' || '[]') }}
+          && '[{"os": "macos-15", "python": "3.14"}]' || '[]') }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -77,7 +77,7 @@ jobs:
           # One macOS job builds both wheels (Apple silicon, then Intel
           # cross-compiled): hosted macOS runners are scarce, and a second
           # macOS job was often cancelled unacquired.
-          - { runner: macos-latest, target: aarch64-apple-darwin, cross: x86_64-apple-darwin }
+          - { runner: macos-15, target: aarch64-apple-darwin, cross: x86_64-apple-darwin }
           - { runner: windows-latest, target: x64 }
     steps:
       - uses: actions/checkout@v7

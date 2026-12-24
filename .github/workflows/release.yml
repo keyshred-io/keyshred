@@ -50,7 +50,7 @@ jobs:
           # One macOS job builds both targets: Apple silicon natively, then
           # Intel cross-compiled. Hosted macOS runners are scarce, and a
           # second macOS job was often cancelled unacquired.
-          - { target: aarch64-apple-darwin, runner: macos-latest, cross: x86_64-apple-darwin }
+          - { target: aarch64-apple-darwin, runner: macos-15, cross: x86_64-apple-darwin }
           - { target: x86_64-pc-windows-msvc, runner: windows-latest }
     runs-on: ${{ matrix.runner }}
     env:
