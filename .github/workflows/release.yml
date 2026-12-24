@@ -94,7 +94,7 @@ jobs:
             crates/keyshred-ffi/tests/c/smoke.c target/"$TARGET"/release/libkeyshred.a \
             $(cat native-static-libs.txt) -o smoke
           mkdir smoke-store
-          ./smoke smoke-store
+          ./smoke "$PWD/smoke-store"
 
       - name: Package
         run: |
