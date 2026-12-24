@@ -31,30 +31,72 @@ rewritten.
 > will change, and the cryptographic design has not been independently
 > reviewed. Do not use KeyShred to protect production data yet.
 
-## How it works
+## How it works: AI agents on customer data
+
+A typical deployment. A company wants an AI agent to answer questions such
+as *"which regions grew fastest last quarter?"* over its customer and
+transaction data. Customers' names and contact details must never reach the
+model provider, a customer must be erasable on request, and transaction
+records must be kept for years for anti-money-laundering rules.
 
 ```mermaid
 flowchart LR
-    src[(Source data)] -->|encrypt at ingest| lake[(Parquet in the lake)]
-    keys[(Key store<br/>one key per subject)] -.->|keys| src
-    lake -->|no key access| agent[AI agent, BI tool:<br/>ciphertext]
-    lake -->|keys + stated purpose| reader[Authorised reader:<br/>plaintext, audited]
-    forget[forget subject] -->|destroy key| keys
+    subgraph src["Your systems"]
+        db[("Databases<br/>Postgres, MySQL, ...")]
+        apps["Apps and SaaS<br/>CRM, billing, support"]
+    end
+
+    pipe["CDC stream or batch job<br/>+ KeyShred SDK<br/><i>encrypts personal fields</i>"]
+
+    subgraph lake["Lakehouse: S3, GCS, Azure"]
+        files[("Parquet files<br/>name, email, phone: <b>ciphertext</b><br/>amount, date, region: clear")]
+    end
+
+    keys[("KeyShred key store<br/>one key per customer<br/>own bucket, wrapped by KMS")]
+
+    agent["AI agent<br/><b>no key access</b>"]
+    llm["Model provider<br/>(third party)"]
+    app["Support app, DPO<br/>keys + stated purpose<br/><i>audited</i>"]
+
+    db --> pipe
+    apps --> pipe
+    keys -. "keys" .-> pipe
+    pipe --> files
+    files -- "SQL, DuckDB, pandas" --> agent
+    agent -- "only ciphertext and<br/>clear columns leave" --> llm
+    files --> app
+    keys -. "keys" .-> app
+    app -. "forget: destroy key" .-> keys
 ```
 
-1. **Encrypt before the data lands.** A job (Python today) encrypts the
-   columns named in a YAML policy, each value under its row's subject key and
-   bound to its table, column and subject, so a value copied elsewhere fails
-   to decrypt. Files are self-describing: decrypting them needs no policy.
-2. **Read with or without keys.** Anyone can read the files; only clients
-   that can obtain keys see plaintext, and they must state a purpose.
-3. **Forget.** Destroying a subject's key makes every copy of their protected
-   fields unreadable. Their rows remain, with the protected fields reading as
-   erased (null) and the clear columns intact.
+1. **Extract and encrypt before the data lands.** A CDC stream or a
+   scheduled batch job reads from your databases and apps and calls KeyShred
+   before writing to the lake. The columns named in a YAML policy (name,
+   email, phone) are encrypted, each value under its customer's own key and
+   bound to its table, column and customer, so a value copied elsewhere fails
+   to decrypt. Amounts, dates, regions and ids stay in the clear. Today you
+   call the SDK from your own pipeline (for example a Python job, or a
+   consumer of your CDC tool); a built-in Postgres CDC connector is planned.
+2. **The agent works on the lake, without keys.** The agent's environment
+   has no access to the key store. It queries the files with any engine,
+   and joins and aggregates on the clear columns. Whatever it sends to the
+   model provider contains ciphertext in place of names and emails, never
+   the personal data itself, and no prompt injection can make it reveal
+   values it cannot decrypt.
+3. **People who need plaintext get it, audited.** A support application or
+   the data protection officer obtains keys, states a purpose for each read,
+   and every read is written to a hash-chained audit log.
+4. **Erasure on request.** `forget` destroys the customer's key. Every copy
+   of their protected fields (files, snapshots, backups, exports) becomes
+   unreadable without rewriting anything; their transactions stay, with the
+   personal fields reading as erased (null), and an erasure certificate is
+   returned. A legal hold blocks erasure while a legal matter is open.
 
-Keys live in a separate key store (sharded files on object storage or a local
-folder), wrapped by your KMS. See [docs/architecture.md](docs/architecture.md)
-and the [threat model](docs/threat-model.md).
+Columns left in the clear do reach the model, so classify them with care:
+see [Limitations](#limitations). Keys live in a separate key store (sharded
+files on object storage or a local folder), wrapped by your KMS; see
+[docs/architecture.md](docs/architecture.md) and the
+[threat model](docs/threat-model.md).
 
 ## Example
 
