@@ -53,8 +53,8 @@ local emulators, and `scripts/ffi-smoke.sh` links the C library.
 `main` is protected: every change goes through a pull request, and the Linux
 CI, Python, MSRV, cargo-deny and object-storage checks must pass before it
 can merge ([docs/releasing.md](docs/releasing.md) lists them). Fuzz jobs run
-when fuzzed code changes. macOS jobs run after merge and weekly, not on pull
-requests (macOS runners are scarce); a maintainer can run them on a branch
+when fuzzed code changes. macOS jobs run on release tags and weekly, not on pull
+requests or pushes to `main` (macOS runners are scarce); a maintainer can run them on a branch
 by hand when a change is platform-specific.
 
 - **Tests for every behaviour change.** Bug fixes come with a test that fails

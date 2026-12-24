@@ -22,13 +22,15 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        # Hosted macOS runners are scarce: pull-request jobs were often
-        # cancelled unacquired after 15 minutes, sending false failures. So
-        # macOS runs after merge (pushes to main), on release tags, manual
-        # runs and the weekly schedule, never on pull requests. To test a
-        # branch on macOS before merging: gh workflow run ci.yml --ref <branch>
+        # Hosted macOS runners are scarce: jobs were often cancelled
+        # unacquired after 15 minutes, on pull requests and on pushes to
+        # main alike, sending false failures. So macOS runs only on release
+        # tags, manual runs and the weekly schedule. To test a branch on
+        # macOS: gh workflow run ci.yml --ref <branch>
         os: >-
-          ${{ fromJSON(github.event_name != 'pull_request'
+          ${{ fromJSON((github.event_name == 'schedule'
+          || github.event_name == 'workflow_dispatch'
+          || startsWith(github.ref, 'refs/tags/'))
           && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
     steps:
       - uses: actions/checkout@v7
