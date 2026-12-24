@@ -206,8 +206,9 @@ done:
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2) {
-        fprintf(stderr, "usage: %s EMPTY_DIR\n", argv[0]);
+    /* The folder becomes a file:// URL, which needs an absolute path. */
+    if (argc != 2 || argv[1][0] != '/') {
+        fprintf(stderr, "usage: %s ABSOLUTE_EMPTY_DIR\n", argv[0]);
         return 2;
     }
     uint8_t dek[KS_DEK_LEN], key_id[KS_KEY_ID_LEN], got_id[KS_KEY_ID_LEN];
