@@ -15,6 +15,9 @@ keyshred-store = { workspace = true, features = ["object-store"] }
 keyshred-kms.workspace = true
 arrow-array.workspace = true
 arrow-schema.workspace = true
+# arrow_schema_layout: the ARROW:schema entry of Parquet files.
+arrow-ipc.workspace = true
+base64.workspace = true
 async-trait.workspace = true
 # Bounded concurrency for bulk legal holds (no crypto; also used by keyshred-store).
 futures-util.workspace = true

@@ -253,6 +253,19 @@ int32_t ks_legal_holds(const ks_client *client,
                        const uint8_t *subject_id, size_t subject_id_len,
                        char **holds);
 
+/* Describe the KeyShred columns recorded in a Parquet file's ARROW:schema
+ * key-value entry (the base64 Arrow IPC schema that pyarrow and arrow-rs
+ * write), for readers that do not decode it, such as DuckDB. On success
+ * *info receives JSON, freed with ks_string_free:
+ *   {"table": "customers", "subject": "customer_id",
+ *    "columns": [{"name": "email", "original_type": "Utf8"}]}
+ * table, subject and original_type are null when absent; columns is empty
+ * when nothing is encrypted. Input that is not a base64 Arrow IPC schema,
+ * an unsupported keyshred.encryption version or an unknown original type
+ * gives KS_ERR_CONFIG. Uses no key and no client. */
+int32_t ks_arrow_schema_info(const uint8_t *arrow_schema, size_t arrow_schema_len,
+                             char **info);
+
 /* ------------------------------------------------------------------------
  * Audit log: read access to the audit log only, no client, key store or KMS,
  * so an auditor can check it without any key access. location is a

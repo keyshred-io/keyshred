@@ -74,6 +74,12 @@ stated purpose, and `forget` erases a subject without rewriting files.
   optional; `ks_init_report` struct) and `ks_client_open_existing`, which
   creates nothing, not even a development key, so a mistyped location
   fails instead of `ks_forget` certifying an empty store.
+- Reading a Parquet file's KeyShred layout from its `ARROW:schema` entry
+  (the base64 Arrow IPC schema pyarrow and arrow-rs write), for readers that
+  do not decode it, such as DuckDB. Rust SDK: `keyshred::arrow_schema_layout`
+  returning a `SchemaLayout` (table, subject column, encrypted columns with
+  their original types). C: `ks_arrow_schema_info`, the same as JSON. Uses no
+  key. The entry is untrusted input: new fuzz target `arrow_schema`.
 - C: `ks_decrypt_from_metadata` decrypts a whole record batch from its
   KeyShred schema metadata, without a policy. The batch crosses as an
   Arrow C Data Interface struct array (as DuckDB, pyarrow and nanoarrow

@@ -1273,6 +1273,51 @@ pub unsafe extern "C" fn ks_legal_hold_release_many(
     }
 }
 
+/// Describe the KeyShred columns recorded in a Parquet file's `ARROW:schema`
+/// key-value entry (the base64 Arrow IPC schema that pyarrow and arrow-rs
+/// write), so a reader that does not decode it (such as DuckDB) can find the
+/// encrypted columns, their original types, the table and the subject
+/// column. Uses no key and no client.
+///
+/// # Safety
+/// The (`arrow_schema`, `arrow_schema_len`) pair must be readable and
+/// `info` writable.
+#[no_mangle]
+pub unsafe extern "C" fn ks_arrow_schema_info(
+    arrow_schema: *const u8,
+    arrow_schema_len: usize,
+    info: *mut *mut c_char,
+) -> i32 {
+    guarded(|| {
+        if info.is_null() {
+            return invalid("info is required");
+        }
+        // SAFETY: forwarded from this function's contract.
+        let Some(entry) = (unsafe { slice(arrow_schema, arrow_schema_len) }) else {
+            return invalid("arrow_schema is null");
+        };
+        let layout = match sdk::arrow_schema_layout(entry) {
+            Ok(l) => l,
+            Err(e) => return fail(e),
+        };
+        let columns: Vec<serde_json::Value> = layout
+            .columns
+            .iter()
+            .map(|c| serde_json::json!({"name": c.name, "original_type": c.original_type}))
+            .collect();
+        let json = serde_json::json!({
+            "table": layout.table,
+            "subject": layout.subject,
+            "columns": columns,
+        });
+        match serde_json::to_string(&json) {
+            // SAFETY: `info` checked non-null above.
+            Ok(text) => unsafe { string_out(text, info) },
+            Err(_) => fail(Error::Internal("schema info serialisation")),
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2096,5 +2141,100 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// Encode `schema` as a Parquet ARROW:schema entry: base64 of the
+    /// continuation marker, the length and the IPC schema message.
+    fn arrow_schema_entry(schema: &Schema) -> String {
+        use base64::Engine;
+        let gen = arrow_ipc::writer::IpcDataGenerator::default();
+        let mut tracker = arrow_ipc::writer::DictionaryTracker::new(true);
+        let message = gen.schema_to_bytes_with_dictionary_tracker(
+            schema,
+            &mut tracker,
+            &arrow_ipc::writer::IpcWriteOptions::default(),
+        );
+        let mut bytes = vec![0xff; 4];
+        bytes.extend((message.ipc_message.len() as u32).to_le_bytes());
+        bytes.extend(&message.ipc_message);
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    fn schema_info(entry: &[u8]) -> (i32, Option<serde_json::Value>) {
+        let mut out: *mut c_char = ptr::null_mut();
+        // SAFETY: valid slice and out-pointer.
+        let rc = unsafe { ks_arrow_schema_info(entry.as_ptr(), entry.len(), &mut out) };
+        if rc != KS_OK {
+            return (rc, None);
+        }
+        // SAFETY: a library-owned string, freed below.
+        let text = unsafe { CStr::from_ptr(out) }.to_str().unwrap().to_owned();
+        // SAFETY: returned by ks_arrow_schema_info.
+        unsafe { ks_string_free(out) };
+        (rc, Some(serde_json::from_str(&text).unwrap()))
+    }
+
+    fn encrypted_field(name: &str, original: Option<&str>) -> Field {
+        let mut meta = std::collections::HashMap::from([(
+            sdk::META_ENCRYPTION.to_string(),
+            sdk::ENCRYPTION_V1.to_string(),
+        )]);
+        if let Some(t) = original {
+            meta.insert(sdk::META_ORIGINAL_TYPE.to_string(), t.to_string());
+        }
+        Field::new(name, DataType::LargeBinary, true).with_metadata(meta)
+    }
+
+    #[test]
+    fn arrow_schema_info_lists_encrypted_columns() {
+        let schema = Schema::new(vec![
+            Field::new("customer_id", DataType::Int64, false),
+            encrypted_field("email", Some("Utf8")),
+            encrypted_field("photo", None),
+            Field::new("amount", DataType::Float64, true),
+        ])
+        .with_metadata(std::collections::HashMap::from([
+            (sdk::META_TABLE.to_string(), "customers".to_string()),
+            (sdk::META_SUBJECT.to_string(), "customer_id".to_string()),
+        ]));
+        let (rc, info) = schema_info(arrow_schema_entry(&schema).as_bytes());
+        assert_eq!(rc, KS_OK);
+        assert_eq!(
+            info.unwrap(),
+            serde_json::json!({
+                "table": "customers",
+                "subject": "customer_id",
+                "columns": [
+                    {"name": "email", "original_type": "Utf8"},
+                    {"name": "photo", "original_type": null},
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn arrow_schema_info_without_keyshred_metadata() {
+        let schema = Schema::new(vec![Field::new("a", DataType::Utf8, true)]);
+        let (rc, info) = schema_info(arrow_schema_entry(&schema).as_bytes());
+        assert_eq!(rc, KS_OK);
+        assert_eq!(
+            info.unwrap(),
+            serde_json::json!({"table": null, "subject": null, "columns": []})
+        );
+    }
+
+    #[test]
+    fn arrow_schema_info_rejects_bad_input() {
+        assert_eq!(schema_info(b"not base64!").0, KS_ERR_CONFIG);
+        assert_eq!(schema_info(b"AAAA").0, KS_ERR_CONFIG);
+        let mut field = encrypted_field("email", Some("Utf8"));
+        field.metadata_mut().insert(sdk::META_ENCRYPTION, "v9");
+        let entry = arrow_schema_entry(&Schema::new(vec![field]));
+        assert_eq!(schema_info(entry.as_bytes()).0, KS_ERR_CONFIG);
+        let entry = arrow_schema_entry(&Schema::new(vec![encrypted_field("e", Some("Int64"))]));
+        assert_eq!(schema_info(entry.as_bytes()).0, KS_ERR_CONFIG);
+        // SAFETY: a null out-pointer is rejected before use.
+        let rc = unsafe { ks_arrow_schema_info(ptr::null(), 0, ptr::null_mut()) };
+        assert_eq!(rc, KS_ERR_INVALID_ARGUMENT);
     }
 }

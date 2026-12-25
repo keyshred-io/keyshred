@@ -16,6 +16,7 @@ libfuzzer-sys = "0.4"
 arbitrary = { version = "1", features = ["derive"] }
 keyshred-core = { path = "../crates/keyshred-core" }
 keyshred = { path = "../crates/keyshred" }
+base64 = "0.23"
 
 [workspace]
 members = ["."]
@@ -54,6 +55,13 @@ bench = false
 [[bin]]
 name = "policy"
 path = "fuzz_targets/policy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "arrow_schema"
+path = "fuzz_targets/arrow_schema.rs"
 test = false
 doc = false
 bench = false
