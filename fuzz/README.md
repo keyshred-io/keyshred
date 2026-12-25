@@ -11,6 +11,7 @@ round trips the format depends on.
 | `shard_header` | Arbitrary key-store files never panic the header parser; every accepted header serialises back to the same bytes |
 | `shard_body` | Shard entries survive encode and decode; arbitrary authenticated body bytes fail cleanly, never panic |
 | `policy` | Arbitrary policy YAML never panics or overflows the stack; every accepted policy is valid |
+| `arrow_schema` | Arbitrary Parquet `ARROW:schema` entries never panic the KeyShred layout reader (`arrow_schema_layout`, used by the DuckDB extension for every file it opens) |
 
 ## Run
 
@@ -38,7 +39,8 @@ and artifacts are not committed.
 ## In CI
 
 `.github/workflows/fuzz.yml` runs every target for 60 seconds on pull
-requests that touch `keyshred-core`, the policy parser or `fuzz/`; for 15
+requests that touch `keyshred-core`, the policy parser, the `ARROW:schema`
+layout reader or `fuzz/`; for 15
 minutes every Sunday; and for a chosen time on a manual run. The corpus is
 cached between runs. A crash fails the job and uploads its input as an
 artifact.

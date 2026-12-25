@@ -10,6 +10,7 @@ on:
     paths:
       - "crates/keyshred-core/**"
       - "crates/keyshred/src/policy.rs"
+      - "crates/keyshred/src/parquet_layout.rs"
       - "fuzz/**"
       - ".github/workflows/fuzz.yml"
   schedule:
@@ -33,7 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [ciphertext, value_roundtrip, shard_header, shard_body, policy]
+        target: [ciphertext, value_roundtrip, shard_header, shard_body, policy, arrow_schema]
     env:
       SECONDS_PER_TARGET: ${{ github.event_name == 'pull_request' && '60' || inputs.seconds || '900' }}
     steps:
