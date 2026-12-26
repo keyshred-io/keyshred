@@ -1,5 +1,7 @@
 # KeyShred
 
+[![PyPI](https://img.shields.io/pypi/v/keyshred.svg)](https://pypi.org/project/keyshred/)
+[![Release](https://img.shields.io/github/v/release/keyshred-io/keyshred)](https://github.com/keyshred-io/keyshred/releases/latest)
 [![CI](https://github.com/keyshred-io/keyshred/actions/workflows/ci.yml/badge.svg)](https://github.com/keyshred-io/keyshred/actions/workflows/ci.yml)
 [![Python](https://github.com/keyshred-io/keyshred/actions/workflows/python.yml/badge.svg)](https://github.com/keyshred-io/keyshred/actions/workflows/python.yml)
 [![Fuzz](https://github.com/keyshred-io/keyshred/actions/workflows/fuzz.yml/badge.svg)](https://github.com/keyshred-io/keyshred/actions/workflows/fuzz.yml)
@@ -187,27 +189,38 @@ Know these before relying on KeyShred:
 
 ## Getting started
 
-Nothing is published to PyPI or crates.io yet, so build from source.
-Requires Rust 1.95 or later and, for the Python package, Python 3.11 or later.
+**Python** (3.11 or later; wheels for Linux x86_64 and arm64, macOS Apple
+silicon and Intel, and Windows x64):
+
+```bash
+pip install keyshred
+```
+
+**The `keyshred` command and the C library** (`libkeyshred` with
+`keyshred.h`): download the archive for your platform from
+[GitHub Releases](https://github.com/keyshred-io/keyshred/releases/latest).
+Every file has a SHA-256 checksum, an SBOM and signed build provenance;
+[docs/releasing.md](docs/releasing.md#4-verifying-a-download) shows how to
+verify a download. For example, on a Mac with Apple silicon:
+
+```bash
+curl -LO https://github.com/keyshred-io/keyshred/releases/download/v0.1.0/keyshred-0.1.0-aarch64-apple-darwin.tar.gz
+tar -xzf keyshred-0.1.0-aarch64-apple-darwin.tar.gz
+keyshred-0.1.0-aarch64-apple-darwin/keyshred selftest
+```
+
+**Rust:** the crates are not on crates.io yet. Build from source, with Rust
+1.95 or later:
 
 ```bash
 git clone https://github.com/keyshred-io/keyshred && cd keyshred
 cargo test --all                          # Rust tests
 cargo run -p keyshred-cli -- selftest     # check the build against the test vectors
-cargo install --path crates/keyshred-cli  # the keyshred command
 ```
 
-Python package, in a virtual environment:
-
-```bash
-pip install maturin pyarrow pytest
-maturin build --release --manifest-path python/Cargo.toml --out dist
-pip install --no-deps --find-links dist keyshred
-python -I -m pytest -q python/tests
-```
-
-More for contributors, including object-storage tests against local
-emulators and the C library: [CONTRIBUTING.md](CONTRIBUTING.md).
+More for contributors, including building the Python package from source,
+object-storage tests against local emulators and the C library:
+[CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Documentation
 
@@ -226,8 +239,7 @@ emulators and the C library: [CONTRIBUTING.md](CONTRIBUTING.md).
 - **DuckDB extension** ([keyshred-duckdb](https://github.com/keyshred-io/keyshred-duckdb)),
   linking the same Rust core through the C library, so files written from
   Python decrypt in DuckDB and the other way round; then DuckLake.
-- **Releases:** the Python package on PyPI, Rust crates on crates.io, and the
-  CLI and C library on GitHub Releases (later Homebrew).
+- **Distribution:** Rust crates on crates.io, and the CLI on Homebrew.
 - **Quickstart:** a Docker Compose demo of an AI agent before and after
   `forget`.
 - **Key lifecycle:** KMS master-key rotation, resharding, scheduled retention.
@@ -272,10 +284,6 @@ Please report vulnerabilities privately: see [SECURITY.md](SECURITY.md).
 Release files come with SHA-256 checksums, SBOMs and signed build
 provenance; [docs/releasing.md](docs/releasing.md#4-verifying-a-download)
 shows how to verify a download.
-
-Release files come with SHA-256 checksums, SBOMs and signed build provenance;
-[docs/releasing.md](docs/releasing.md#4-verifying-a-download) shows how to
-verify a download.
 
 ## Licence
 
