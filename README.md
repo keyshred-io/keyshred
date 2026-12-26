@@ -163,7 +163,7 @@ For a fuller walk-through, from a source database to an erased customer, see
 | **Audit** | Append-only, hash-chained log of key access (who, purpose, tables, columns, counts) and erasures, with pseudonymous subject hashes and no personal data. Verify and export it with read access only. |
 | **Key store** | Sharded, sealed key files with exactly one key per subject under concurrent writers (conditional writes). Local folder, or object storage: Amazon S3 and S3-compatible stores, Google Cloud Storage, Azure Blob Storage. [Specified](docs/spec/key-store-format.md). |
 | **KMS** | AWS KMS, or a local development key. |
-| **Interfaces** | Python (pyarrow, Polars and DuckDB objects; Parquet), Rust SDK (Arrow), C library (`libkeyshred` and [`keyshred.h`](crates/keyshred-ffi/include/keyshred.h), Arrow C Data Interface), and the `keyshred` CLI. |
+| **Interfaces** | Python (pyarrow, Polars and DuckDB objects; Parquet), Rust SDK (Arrow), C library (`libkeyshred` and [`keyshred.h`](crates/keyshred-ffi/include/keyshred.h), Arrow C Data Interface), the `keyshred` CLI, and the [DuckDB extension](https://github.com/keyshred-io/keyshred-duckdb) (reads and decrypts KeyShred Parquet files in SQL). |
 
 ## Limitations
 
@@ -182,8 +182,9 @@ Know these before relying on KeyShred:
 - **Text and binary columns only** are encrypted today.
 - **Quasi-identifiers** (postcode, date of birth, gender) can re-identify
   people even when names are encrypted. Decide which columns to protect.
-- **DuckDB decryption is planned**, not available: DuckDB can read the files
-  today but sees ciphertext in protected columns.
+- **DuckDB reads only.** The [DuckDB extension](https://github.com/keyshred-io/keyshred-duckdb)
+  decrypts in SQL; encrypting, `forget` and legal holds are done with the
+  Python package or the `keyshred` command for now.
 - **Key rotation** (KMS master key, per-subject keys) and resharding are not
   implemented yet.
 
@@ -236,9 +237,9 @@ object-storage tests against local emulators and the C library:
 
 ## Roadmap
 
-- **DuckDB extension** ([keyshred-duckdb](https://github.com/keyshred-io/keyshred-duckdb)),
-  linking the same Rust core through the C library, so files written from
-  Python decrypt in DuckDB and the other way round; then DuckLake.
+- **DuckDB extension:** encrypting, `forget` and legal holds in SQL (0.1.0
+  reads and decrypts), listing in DuckDB Community Extensions; then
+  DuckLake.
 - **Distribution:** Rust crates on crates.io, and the CLI on Homebrew.
 - **Quickstart:** a Docker Compose demo of an AI agent before and after
   `forget`.
