@@ -2,7 +2,7 @@
 # keyshred.h) for every supported platform, with SHA-256 checksums, CycloneDX
 # SBOMs and signed build provenance (GitHub artifact attestations, Sigstore).
 #
-# - A pushed `v*` tag builds, attests and creates a DRAFT pre-release with the
+# - A pushed `v*` tag builds, attests and creates a DRAFT release with the
 #   changelog section as notes. A maintainer reviews and publishes it.
 # - A manual run is a dry run: the same build and packaging, uploaded as
 #   workflow artifacts only. Nothing is attested or released.
@@ -199,16 +199,19 @@ jobs:
           subject-path: dist/libkeyshred-${{ env.VERSION }}-*
           sbom-path: dist/sbom-keyshred-ffi-${{ env.VERSION }}.cdx.json
 
-      - name: Create the draft pre-release
-        # Draft: a maintainer reviews and publishes it. Pre-release while the
-        # format is a draft (0.x): nothing should protect production data yet.
+      - name: Create the draft release
+        # Draft: a maintainer reviews and publishes it. A plain version tag
+        # becomes a normal release (0.x already says the format is a draft);
+        # a tag with a suffix, such as v0.2.0-rc.1, becomes a pre-release.
         if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
           scripts/release-check.sh "$TAG" notes.md >/dev/null
-          gh release create "$TAG" dist/* --draft --prerelease --verify-tag \
+          pre=()
+          if [[ "$TAG" == *-* ]]; then pre=(--prerelease); fi
+          gh release create "$TAG" dist/* --draft "${pre[@]}" --verify-tag \
             --title "KeyShred $VERSION" --notes-file notes.md
 
       - name: Dry run summary
