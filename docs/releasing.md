@@ -129,8 +129,10 @@ the files already there.
 
 4. **Review the draft.** The tag runs `release.yml`, which repeats the
    checks, builds every platform, smoke-tests the shipped files, attests them
-   and creates a **draft pre-release** with the changelog section as notes.
-   Check the files and notes on the Releases page, then publish it.
+   and creates a **draft release** with the changelog section as notes.
+   Check the files and notes on the Releases page, then publish it. Use the
+   draft's **Edit** button, never "Draft a new release", which would create a
+   second, empty release for the same tag.
 5. **Python:** run `python.yml` with `publish=testpypi` from the tag, check
    it as above, then with `publish=pypi`, approving each environment:
 
@@ -141,8 +143,10 @@ the files already there.
 
 6. Start the next changelog section (`## 0.2.0 (unreleased)`).
 
-Releases are marked as pre-releases while the encryption format is a draft
-(0.x). Do not remove that flag before 1.0.0.
+A plain version tag (`v0.2.0`) becomes a normal release, shown as Latest:
+the 0.x version already says the encryption format is a draft, and the
+README says nothing should protect production data yet. A tag with a suffix
+(`v0.2.0-rc.1`) becomes a pre-release, for release candidates.
 
 ## 4. Verifying a download
 
