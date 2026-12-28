@@ -12,6 +12,12 @@ draft encryption format.
   as Latest; a tag with a suffix (`v0.2.0-rc.1`) becomes a pre-release.
   0.1.0 was first published as a pre-release.
 
+### Documentation
+
+- The README installs the DuckDB extension from DuckDB Community Extensions
+  (`INSTALL keyshred FROM community;`), and the customers example installs
+  `keyshred` from PyPI instead of building it from source.
+
 ## 0.1.0 (2026-12-26)
 
 The first working release: a Python job can encrypt personal columns at

@@ -210,6 +210,15 @@ tar -xzf keyshred-0.1.0-aarch64-apple-darwin.tar.gz
 keyshred-0.1.0-aarch64-apple-darwin/keyshred selftest
 ```
 
+**DuckDB** (v2.0.1): the [extension](https://github.com/keyshred-io/keyshred-duckdb)
+reads and decrypts KeyShred Parquet files in SQL. It comes from DuckDB
+Community Extensions:
+
+```sql
+INSTALL keyshred FROM community;
+LOAD keyshred;
+```
+
 **Rust:** the crates are not on crates.io yet. Build from source, with Rust
 1.95 or later:
 
@@ -238,8 +247,7 @@ object-storage tests against local emulators and the C library:
 ## Roadmap
 
 - **DuckDB extension:** encrypting, `forget` and legal holds in SQL (0.1.0
-  reads and decrypts), listing in DuckDB Community Extensions; then
-  DuckLake.
+  reads and decrypts); then DuckLake.
 - **Distribution:** Rust crates on crates.io, and the CLI on Homebrew.
 - **Quickstart:** a Docker Compose demo of an AI agent before and after
   `forget`.
