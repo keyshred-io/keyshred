@@ -12,11 +12,11 @@ All data here is synthetic.
 
 ## Run it
 
-You need Python 3.11 or later and the `keyshred` package, which brings
-`pyarrow` with it. Until `keyshred` is on PyPI, build it from this
-repository (see the main [README](../../README.md#build)).
+You need Python 3.11 or later and the `keyshred` package from
+[PyPI](https://pypi.org/project/keyshred/), which brings `pyarrow` with it.
 
 ```bash
+pip install keyshred
 cd examples/customers
 python make_source.py      # 0. the source database: source/customers.parquet
 python encrypt.py          # 1. encrypt at ingest:   lake/customers.parquet
