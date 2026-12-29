@@ -181,20 +181,20 @@ jobs:
 
       - name: Attest build provenance
         if: github.ref_type == 'tag'
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             dist/keyshred-${{ env.VERSION }}-*
             dist/libkeyshred-${{ env.VERSION }}-*
       - name: Attest the CLI SBOM
         if: github.ref_type == 'tag'
-        uses: actions/attest-sbom@v2
+        uses: actions/attest-sbom@v4
         with:
           subject-path: dist/keyshred-${{ env.VERSION }}-*
           sbom-path: dist/sbom-keyshred-cli-${{ env.VERSION }}.cdx.json
       - name: Attest the library SBOM
         if: github.ref_type == 'tag'
-        uses: actions/attest-sbom@v2
+        uses: actions/attest-sbom@v4
         with:
           subject-path: dist/libkeyshred-${{ env.VERSION }}-*
           sbom-path: dist/sbom-keyshred-ffi-${{ env.VERSION }}.cdx.json
